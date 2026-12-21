@@ -1,2 +1,58 @@
-# Google App Engine generated folder
-appengine-generated/
+# ==========================================
+# Ansible
+# ==========================================
+*.retry
+.vault_pass
+.vault_pass.txt
+vault_password*
+*vault*.txt
+!**/defaults/main.yml
+!**/vars/main.yml
+
+# Local inventory & facts cache
+hosts.local
+inventory/local*
+.fact_cache/
+ansible.log
+
+# Downloaded roles & collections (if managed via requirements.yml)
+roles/*
+!roles/.gitkeep
+collections/
+.ansible/
+
+# ==========================================
+# Containers (Docker / Podman / Buildah)
+# ==========================================
+.env
+.env.*
+!.env.example
+*.tar
+*.tar.gz
+*.tgz
+.docker/
+
+# ==========================================
+# Python / Molecule / Testing
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.molecule/
+.cache/
+.pytest_cache/
+
+# ==========================================
+# OS & Editor Artifacts (macOS / Linux)
+# ==========================================
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
