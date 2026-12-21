@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# rt-selftest: prove the runtime is complete BEFORE it crosses the air gap.
+# Checks every collection/version in the baked-in lock file, key Python imports,
+# dependency consistency, and basic execution.
+# Usage: rt-selftest [extra_python_module ...]
+set -uo pipefail
+fail=0
+py="$(ansible --version | sed -n 's/^ *python version = .*(\(\/[^)]*\))$/\1/p')"
+echo "== $(ansible --version | head -1)   python: ${py}"
+
+"$py" - "${RT_IMPORTS:-hvac infoblox_client netaddr jmespath}" "$@" <<'PY' || fail=1
+import importlib, json, subprocess, sys, yaml
+fail = 0
+lock = yaml.safe_load(open('/etc/ansible-rt/requirements.lock.yaml'))
+out = subprocess.run(['ansible-galaxy', 'collection', 'list', '--format', 'json'],
+                     capture_output=True, text=True, check=True).stdout
+found = {}   # collection name -> [(search path, version), ...] in search order
+for _path, cols in json.loads(out).items():
+    for name, meta in cols.items():
+        found.setdefault(name, []).append((_path, meta['version']))
+for c in lock['collections']:
+    locs = found.get(c['name'], [])
+    got = locs[0][1] if locs else None
+    if len(locs) > 1:
+        # The same collection in two places (for example bundled by the `ansible` pip
+        # package): which copy a playbook uses depends on search order, so the lock
+        # no longer describes what runs.
+        where = ", ".join(f"{v} at {p}" for p, v in locs)
+        print(f"FAIL  collection {c['name']} installed {len(locs)} times: {where}"); fail = 1
+    elif got == str(c['version']):
+        print(f"ok    collection {c['name']} {got}")
+    else:
+        print(f"FAIL  collection {c['name']} want {c['version']} got {got}"); fail = 1
+mods = sys.argv[1].split() + sys.argv[2:]
+for m in mods:
+    try:
+        importlib.import_module(m); print(f"ok    import {m}")
+    except Exception as e:
+        print(f"FAIL  import {m}: {e}"); fail = 1
+sys.exit(fail)
+PY
+
+if "$py" -m pip check >/dev/null 2>&1; then echo "ok    pip check"; else echo "FAIL  pip check"; "$py" -m pip check; fail=1; fi
+if ssh -V >/dev/null 2>&1; then echo "ok    $(ssh -V 2>&1)"; else echo "FAIL  ssh client missing"; fail=1; fi
+if ansible localhost -m ansible.builtin.ping -o >/dev/null 2>&1; then echo "ok    ansible localhost ping"; else echo "FAIL  ansible localhost ping"; fail=1; fi
+if ansible-lint --version >/dev/null 2>&1; then echo "ok    ansible-lint"; else echo "FAIL  ansible-lint"; fail=1; fi
+
+(( fail == 0 )) && echo "== PASS" || echo "== FAIL"
+exit "$fail"

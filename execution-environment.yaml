@@ -1,0 +1,50 @@
+---
+# Single source of truth for the image definition (hybrid approach, see design.md).
+#
+# Do NOT run `ansible-builder build`. Instead:
+#   tools/resolve-deps.sh        -> lock files (requirements.lock.yaml, requirements.txt, bindep.txt)
+#   tools/generate-context.sh    -> ./context  (ansible-builder create; commit + review it)
+#   tools/build-image.sh <tag>   -> podman build from ./context, then rt-selftest
+#
+# Never hand-edit ./context. Put customisations in additional_build_steps below and regenerate.
+version: 3
+
+images:
+  base_image:
+    # Pin by digest for reproducible builds: ...:9-slim@sha256:<digest>
+    name: container-registry.oracle.com/os/oraclelinux:9-slim
+
+options:
+  package_manager_path: /usr/bin/microdnf
+
+dependencies:
+  python_interpreter:
+    package_system: python3.12
+    python_path: /usr/bin/python3.12
+  ansible_core:
+    package_pip: ansible-core>=2.21,<2.22 # exact version comes from requirements.txt
+  ansible_runner:
+    package_pip: ansible-runner
+  galaxy: pkgs/requirements.lock.yaml
+  python: pkgs/requirements.txt
+  system: pkgs/bindep.txt
+
+additional_build_files:
+- src: scripts
+  dest: scripts
+- src: pkgs/requirements.lock.yaml
+  dest: meta
+
+additional_build_steps:
+  prepend_base:
+  - RUN /usr/bin/microdnf -y install --nodocs python3.12-pip && /usr/bin/microdnf clean all
+  append_final:
+  - COPY _build/scripts/ /usr/local/bin/
+  - RUN chmod 0755 /usr/local/bin/*
+  - COPY _build/meta/requirements.lock.yaml /etc/ansible-rt/requirements.lock.yaml
+  # Writable state outside $HOME (works for any UID with --userns=keep-id).
+  # REQUESTS_CA_BUNDLE: make requests-based libs (hvac, infoblox-client) use the
+  # system trust store instead of certifi's bundle.
+  - ENV ANSIBLE_HOME=/tmp/.ansible ANSIBLE_LOCAL_TEMP=/tmp/.ansible/tmp XDG_CACHE_HOME=/tmp/.cache REQUESTS_CA_BUNDLE=/etc/pki/tls/certs/ca-bundle.crt
+  # Version, revision and build date labels are added by tools/build-image.sh
+  - LABEL org.opencontainers.image.title="ansible-rt"

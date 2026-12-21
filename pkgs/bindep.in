@@ -1,0 +1,12 @@
+# HAND-MAINTAINED system packages. tools/resolve-deps.sh merges these with what
+# collections declare and writes bindep.txt.
+# [compile] entries exist only in the build stage, never in the final image.
+gcc [compile platform:rpm]
+python3.12-devel [compile platform:rpm]
+openssh-clients [platform:rpm]
+# ansible.posix.synchronize runs rsync on the controller side
+rsync [platform:rpm]
+git-core [platform:rpm]
+jq [platform:rpm]
+util-linux [platform:rpm]
+ca-certificates [platform:rpm]

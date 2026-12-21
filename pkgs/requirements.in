@@ -1,0 +1,49 @@
+# HAND-MAINTAINED: only Python packages YOU need directly.
+# Dependencies that collections declare themselves are discovered by
+# tools/resolve-deps.sh. Add here anything a collection forgets to declare.
+#######################################################################################
+# Do NOT add the full `ansible` community package here. It bundles about 100 of its own
+# collections into site-packages, which duplicate (and shadow) the versions locked in
+# requirements.lock.yaml. ansible-core is pinned in execution-environment.yaml and in
+# resolve-deps.sh; collections are declared in requirements.yaml.
+#
+# ansible-builder is not listed either: it is a build-host tool, installed by
+# resolve-deps.sh and generate-context.sh, and is not needed in the runtime image.
+
+# Ansible tooling
+ansible-runner
+# ansible.utils ipaddr filters
+netaddr
+# community.general.json_query
+jmespath
+# linting, inside the same runtime
+ansible-lint
+
+# HashiCorp Vault
+# community.hashi_vault
+hvac
+
+# Infoblox
+# infoblox.nios_modules (modules, lookups, inventory plugin)
+infoblox-client
+
+# VMware
+pyvmomi
+requests
+
+# Windows / Microsoft AD connectivity
+pywinrm
+pypsrp
+
+# Others
+requests
+requests_ntlm
+setuptools
+urllib3
+wheel
+
+# Optional: only if you use microsoft.ad's LDAP inventory/lookups from the controller
+sansldap
+pyspnego>=0.8.0
+dnspython
+dpapi-ng

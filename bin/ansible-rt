@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+#
+# ansible-rt: run Ansible tooling inside the containerised runtime, ephemerally.
+#
+#   ansible-rt ansible all --list-hosts
+#   ansible-rt ansible-lint site.yaml roles/webserver/
+#   ansible-rt list-my-inventory -i inventories/prod
+#   ansible-rt bash                          # interactive shell inside the runtime
+#
+# Transparent mode: symlink tool names to this script, e.g.
+#   ln -s ansible-rt ~/bin/ansible ; ln -s ansible-rt ~/bin/ansible-playbook
+# Affects only YOUR PATH; the system-wide Ansible is untouched.
+#
+# Settings:
+#   ANSIBLE_RT_IMAGE   image ref; pin a tag or digest, never :latest
+#   ANSIBLE_RT_EXTRA   extra podman run args, e.g. "-v /srv/keys:/srv/keys:ro"
+set -euo pipefail
+
+IMAGE="${ANSIBLE_RT_IMAGE:-nexus.example.internal:8443/ansible/ansible-rt:2.21-1}"
+
+tool="$(basename "$0")"
+if [[ "$tool" == "ansible-rt" ]]; then
+  [[ $# -ge 1 ]] || { echo "usage: ansible-rt <command> [args...]" >&2; exit 2; }
+  tool="$1"; shift
+fi
+
+# Mount the whole git repo (so roles and ../ paths resolve) and keep your relative cwd.
+root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+rel="${PWD#"$root"}"
+
+args=(
+  --rm
+  --init                          # reap ssh ControlPersist children; Ctrl-C behaves
+  --userns=keep-id                # your UID inside: keys readable, files you create stay yours
+  --network=host                  # jump host's own network stack: same IP, DNS, routes, firewall path
+  --security-opt label=disable    # SELinux: required to use the ssh-agent socket
+  --pull=never                    # only run images explicitly pulled from Nexus
+  -v "${root}:/work"
+  -w "/work${rel}"
+  -e TERM
+)
+
+if [[ -t 0 && -t 1 ]]; then args+=(-it); else args+=(-i); fi
+
+# --- SSH -------------------------------------------------------------------
+# Agent (preferred): the private key never enters the container.
+if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK}" ]]; then
+  args+=(-v "${SSH_AUTH_SOCK}:/run/ssh-agent.sock" -e SSH_AUTH_SOCK=/run/ssh-agent.sock)
+fi
+# Keys, ssh config: read-only, same path as on the host.
+if [[ -d "${HOME}/.ssh" ]]; then
+  args+=(-v "${HOME}/.ssh:${HOME}/.ssh:ro")
+  # known_hosts writable so new host keys can be recorded (ssh appends to it)
+  [[ -f "${HOME}/.ssh/known_hosts" ]] && args+=(-v "${HOME}/.ssh/known_hosts:${HOME}/.ssh/known_hosts:rw")
+fi
+
+# --- TLS trust for controller-side API calls (Vault, Infoblox, vCenter, LDAPS) ---
+# Use the jump host's trust store, so a new internal CA never needs an image rebuild.
+[[ -d /etc/pki/ca-trust/extracted ]] && args+=(-v /etc/pki/ca-trust/extracted:/etc/pki/ca-trust/extracted:ro)
+
+# --- Secrets ---------------------------------------------------------------
+if [[ -n "${ANSIBLE_VAULT_PASSWORD_FILE:-}" ]]; then
+  vpf="$(readlink -f "$ANSIBLE_VAULT_PASSWORD_FILE")"
+  args+=(-v "${vpf}:/run/secrets/vault-pass:ro" -e ANSIBLE_VAULT_PASSWORD_FILE=/run/secrets/vault-pass)
+fi
+[[ -f "${HOME}/.vault-token" ]] && args+=(-v "${HOME}/.vault-token:${HOME}/.vault-token:ro")
+
+# Pass through ANSIBLE_* and HashiCorp VAULT_* variables (paths must make sense under /work).
+while IFS= read -r v; do
+  [[ "$v" == ANSIBLE_RT_* || "$v" == ANSIBLE_VAULT_PASSWORD_FILE ]] && continue
+  args+=(-e "$v")
+done < <(compgen -e | grep -E '^(ANSIBLE_|VAULT_)' || true)
+
+if [[ -n "${ANSIBLE_RT_EXTRA:-}" ]]; then
+  read -r -a extra <<< "${ANSIBLE_RT_EXTRA}"
+  args+=("${extra[@]}")
+fi
+
+exec podman run "${args[@]}" "$IMAGE" "$tool" "$@"

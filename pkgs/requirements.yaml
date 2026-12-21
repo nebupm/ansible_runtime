@@ -1,0 +1,44 @@
+---
+# HAND-MAINTAINED: the collections you use directly.
+# tools/resolve-deps.sh resolves these (plus collection-to-collection deps)
+# into requirements.lock.yaml with exact versions. Pin here once validated.
+collections:
+# ==========================================
+# Ansible Community Collections
+# Linux targets (OL 8/9/10)
+# ==========================================
+- name: ansible.posix
+- name: community.general
+- name: ansible.utils
+- name: community.crypto
+# ==========================================
+# HashiCorp Vault
+# HashiCorp Vault (lookups and modules run on the controller)
+# ==========================================
+- name: community.hashi_vault
+# ==========================================
+# Infoblox NIOS / DNS / IPAM
+# Infoblox NIOS via WAPI (runs on the controller)
+# ==========================================
+- name: infoblox.nios_modules
+# ==========================================
+# Windows 10/11 targets (over OpenSSH)
+# ==========================================
+- name: ansible.windows
+- name: community.windows
+# ==========================================
+# Microsoft Active Directory
+# Microsoft AD (modules execute on a Windows host: a DC or domain member)
+# ==========================================
+- name: microsoft.ad
+# ==========================================
+# Podman on managed Linux hosts (modules execute on the target)
+# ==========================================
+- name: containers.podman
+# ==========================================
+# VMware vSphere / vCenter
+# VMware vSphere: vmware.vmware is where development is happening;
+# community.vmware only for modules not yet migrated (it depends on vmware.vmware)
+# ==========================================
+- name: vmware.vmware
+- name: community.vmware
