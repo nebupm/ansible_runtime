@@ -101,7 +101,9 @@ Classify each hit:
 | Visibility | A user who has never pulled the image sees it in `podman images`, marked read-only |
 | Run | `podman run --rm --pull=never <image> rt-selftest` passes as a normal user, with no subuid or lock-file errors |
 | SELinux | No AVC denials for the store path (`ausearch -m avc -ts recent`) after the file context is applied |
-| Tag switch | After a second tag is added to the store and `ANSIBLE_RT_IMAGE` is changed, a new shell uses the new tag; the old tag still runs |
+| Tag switch | After a second tag is added to the store and `tag` in `/opt/ansible-rt/bin/ansible-rt.cfg` is changed, the next command uses the new tag; the old tag still runs |
+| Concurrency | Two different users, each in their own repository, run `ansible-rt rt-selftest` and `ansible-rt ansible-playbook --syntax-check` at the same time, repeatedly, with no lock, storage or namespace errors. Check that each container saw only its own user's repository |
+| Per-user setup | A user without `/etc/subuid` and `/etc/subgid` entries fails with a clear error, and other users are unaffected |
 
 **Outcome.** If the checks pass, close OI-2. If not, document the per-user `podman pull` model as the standard and remove the shared store from `design.md` §10.7.
 

@@ -1,0 +1,24 @@
+rsync [platform:redhat]  # from collection ansible.posix
+gcc-c++ [doc test platform:rpm]  # from collection ansible.utils
+cryptsetup [platform:dpkg]  # from collection community.crypto
+cryptsetup [platform:rpm]  # from collection community.crypto
+openssh-client [platform:dpkg]  # from collection community.crypto
+openssh-clients [platform:rpm]  # from collection community.crypto
+openssl [platform:dpkg]  # from collection community.crypto
+openssl [platform:rpm]  # from collection community.crypto
+python3-cryptography [platform:dpkg]  # from collection community.crypto
+python3-cryptography [platform:rpm]  # from collection community.crypto
+python3-openssl [platform:dpkg]  # from collection community.crypto
+gcc [compile platform:rpm]  # from collection microsoft.ad
+krb5-devel [compile platform:rpm]  # from collection microsoft.ad
+krb5-libs [platform:rpm]  # from collection microsoft.ad
+python3-devel [compile platform:rpm]  # from collection microsoft.ad
+python39-devel [compile platform:centos-8 platform:rhel-8]  # from collection microsoft.ad
+gcc [compile platform:rpm]  # from collection user
+python3.12-devel [compile platform:rpm]  # from collection user
+openssh-clients [platform:rpm]  # from collection user
+rsync [platform:rpm]  # from collection user
+git-core [platform:rpm]  # from collection user
+jq [platform:rpm]  # from collection user
+util-linux [platform:rpm]  # from collection user
+ca-certificates [platform:rpm]  # from collection user

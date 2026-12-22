@@ -2,7 +2,7 @@
 
 `ansible-rt` is a containerised Ansible control runtime: Python 3.12, ansible-core 2.21, collections, libraries and helper tools in one Podman image. It is built on the low side, carried across the air gap, and run on the high-side jump host without touching the system Ansible.
 
-This guide explains every script (**what it does, how to run it, its key failure points, and how to do the same thing by hand**) and walks through the three release scenarios and the shared installation for all users. For the reasoning behind the design, see [`design.md`](design.md). Future work, risks and open decisions are in [`open-items.md`](open-items.md).
+This guide explains every script (**what it does, how to run it, its key failure points, and how to do the same thing by hand**) and walks through the three release scenarios and the shared installation for all users. For the reasoning behind the design, see [`docs/design.md`](docs/design.md). Future work, risks and open decisions are in [`docs/open-items.md`](docs/open-items.md).
 
 ---
 
@@ -57,11 +57,12 @@ ansible-rt/
 │   ├── package-low.sh           HAND   build the air-gap transfer bundle
 │   └── publish-high.sh          HAND   verify a bundle and push it to Nexus
 ├── bin/
-│   └── ansible-rt               HAND   jump host wrapper
-└── docs/
-    ├── README.md                this guide
-    ├── design.md                design and decisions
-    └── open-items.md            future work, risks and open decisions
+│   ├── ansible-rt               HAND   jump host wrapper
+│   └── ansible-rt.cfg           HAND   wrapper settings: registry, image name, tag
+├── docs/
+│   ├── design.md                design and decisions
+│   └── open-items.md            future work, risks and open decisions
+└── README.md                    this guide
 ```
 
 `HAND` files are edited by people. `GEN` files are produced by scripts and committed. Never edit `GEN` files by hand: change an input and regenerate.
@@ -114,7 +115,7 @@ Also needed:
 
 ## Release scenarios
 
-Three situations cover everything the team does with this repository. Pick the one that matches, then follow it top to bottom. Each scenario uses the scripts described in the [Script reference](#script-reference); the reasoning is in [`design.md`](design.md) §7.
+Three situations cover everything the team does with this repository. Pick the one that matches, then follow it top to bottom. Each scenario uses the scripts described in the [Script reference](#script-reference); the reasoning is in [`docs/design.md`](docs/design.md) §7.
 
 | Scenario | Use it when | Tag |
 |---|---|---|
@@ -273,7 +274,7 @@ git log --oneline --grep='^ansible-rt '                   # one commit per tag
 # 1. edit the input(s) from the table above
 tools/resolve-deps.sh
 tools/generate-context.sh
-git diff -- pkgs/ context/                                # review (what to look for: design.md §7.4 Phase 4)
+git diff -- pkgs/ context/                                # review (what to look for: docs/design.md §7.4 Phase 4)
 git add -A && git commit -m "ansible-rt 2.21-2: <reason>"
 tools/build-image.sh 2.21-2                               # refuses a dirty tree or an existing tag; runs rt-selftest
 
@@ -407,9 +408,82 @@ flowchart LR
     C2 --> M
 ```
 
-**Why a shared image store and not `/opt/ansible`.** The Python environment is built on OL9 against OL9 libraries. Copying it to the OL8 jump host would depend on host packages again, would need a rebuild after the OL9 upgrade, and would undo the isolation from the system Ansible. Only the small wrapper script lives under `/opt`; the runtime stays in the image. See `design.md` §10.7.
+**Why a shared image store and not `/opt/ansible`.** The Python environment is built on OL9 against OL9 libraries. Copying it to the OL8 jump host would depend on host packages again, would need a rebuild after the OL9 upgrade, and would undo the isolation from the system Ansible. Only the small wrapper script lives under `/opt`; the runtime stays in the image. See `docs/design.md` §10.7.
 
-> **Validation pending.** The shared store has not yet been tested on the jump host's Podman. Run the checks in [`open-items.md`](open-items.md) (OI-2) first. If they fail, use the per-user fallback below.
+> **Validation pending.** The shared store has not yet been tested on the jump host's Podman. Run the checks in [`docs/open-items.md`](docs/open-items.md) (OI-2) first. If they fail, use the per-user fallback below.
+
+### How the shared installation works
+
+#### What the shared image store is for
+
+Rootless Podman keeps images in **each user's own storage** (`~/.local/share/containers/storage`). Without sharing, every user would need to `podman login` and `podman pull`, and each would hold a full copy of the image. A tag switch would then need every user to act.
+
+The shared store removes that. The administrator pulls the image **once** into a separate, read-only graph root, and registers it for every user:
+
+| Piece | Where | Who writes it |
+|---|---|---|
+| Image layers (read-only) | `/opt/ansible-rt/storage` | The administrator, once per release: `podman --root /opt/ansible-rt/storage ... pull` |
+| Registration | `additionalimagestores` in `/etc/containers/storage.conf` | The administrator, once |
+| What a running container writes (its writable layer and state) | The invoking user's own storage | Each user's own Podman |
+
+Podman treats an image in an additional store as already present. That is why the wrapper's `--pull=never` finds it, with no pull and no `podman login` for users. The image never changes after build, so sharing it read-only is safe: no user can alter it for anyone else.
+
+```mermaid
+flowchart TB
+    ST[("/opt/ansible-rt/storage<br/>image layers, read-only, one copy")]
+    subgraph a["User A (own storage and namespace)"]
+        CA["container A<br/>writable layer, discarded on exit"]
+    end
+    subgraph b["User B (own storage and namespace)"]
+        CB["container B<br/>writable layer, discarded on exit"]
+    end
+    ST -- "read" --> CA
+    ST -- "read" --> CB
+```
+
+#### How each user's repository reaches the container
+
+The wrapper is one shared script, but it holds **no user data**. It runs as the invoking user and works everything out from that user's own context when it starts:
+
+| Step | What happens |
+|---|---|
+| 1 | The user runs `ansible-rt ...` from inside their own repository, for example `/home/alice/ansible` |
+| 2 | The wrapper finds the Git root of the current directory and adds `-v /home/alice/ansible:/work` |
+| 3 | It adds that user's own `~/.ssh`, `$SSH_AUTH_SOCK`, vault password file and `~/.vault-token`, and passes through their `ANSIBLE_*` and `VAULT_*` variables |
+| 4 | It calls `podman run` **as that user** with `--userns=keep-id`, so the container process has the user's own UID |
+
+Rootless Podman can only mount what the calling user may already read, and the kernel enforces the file permissions. Alice's container sees Alice's repository, and Bob's sees Bob's. Alice's container cannot see Bob's repository unless the filesystem permissions already let Alice read it. See [What `/work` is](#what-work-is) for the mount details.
+
+#### Several users at the same time
+
+Nothing has to coordinate concurrent users, because there is nothing shared to contend over. Every command is its own `podman run --rm` process, and each user's Podman is separate.
+
+| Area | Behaviour with concurrent runs |
+|---|---|
+| Containers | Independent per run. The wrapper sets no `--name`, so Podman picks a random name each time and there are no name clashes. The same user can also run several commands at once |
+| Storage and namespaces | Each user has their own container storage, user namespace and runtime directory (`/run/user/<uid>`) |
+| Scratch state | Facts, caches and SSH ControlPersist sockets live under `/tmp` **inside each container** (`ANSIBLE_HOME=/tmp/.ansible`), so runs do not collide |
+| Shared image store | Read-only. Many containers reading the same layers at once is the normal case |
+| Network | `--network=host` is shared, but Ansible only makes outbound connections, so there are no ports to clash over |
+
+What is **not** isolated or protected:
+
+| Area | Detail | What to do |
+|---|---|---|
+| Files both runs write | Two runs, by one user or two, that write the same files in the same repository (for example two `ansible-vault edit` runs on a shared checkout) conflict exactly as they would with a host-installed Ansible | Give each user their own checkout, as this design intends |
+| CPU and memory | The wrapper sets no limits, so many heavy runs share the jump host's resources. Ansible's default `forks` is 5, and a large value multiplies the load | Agree a `forks` guideline for the team. If needed, the administrator can limit each user's total with the system's resource controls (for example a systemd user slice limit; verify on the OL8 host) |
+
+Per-user prerequisites. The shared store supplies the image, but **each user still needs their own rootless setup**:
+
+```bash
+grep "^$USER:" /etc/subuid /etc/subgid    # namespace ranges must exist for this user
+echo "$XDG_RUNTIME_DIR"                    # a normal login session: /run/user/<uid>
+touch ~/.ssh/known_hosts                   # so the wrapper can mount it writable
+```
+
+A user without `/etc/subuid` and `/etc/subgid` entries gets namespace or `newuidmap` errors on every run, even though the image is shared. Other users are not affected.
+
+> **Not yet tested with several users.** Nothing here has been run with two users at once. The check is listed in [`docs/open-items.md`](docs/open-items.md) under OI-2.
 
 ### Install (administrator, once per release)
 
@@ -509,6 +583,7 @@ Consequences:
 | SELinux denial on the store | File context not applied | Run the `semanage fcontext` and `restorecon` commands above; check `ausearch -m avc -ts recent` |
 | Works for the admin, not for users | The image is only in the admin's own storage | Pull with `--root /opt/ansible-rt/storage` as shown, not a plain `sudo podman pull` |
 | `ansible-rt: command not found` | Old shell, or profile script not loaded | Open a new login shell; check `/etc/profile.d/ansible-rt.sh` |
+| `cannot set up namespace` or `newuidmap` errors for one user only | That user has no `/etc/subuid` and `/etc/subgid` entries, or no login session | Ask an administrator to add the entries; the shared image store does not replace them |
 | `inventory not found` | Path is outside the mounted repository | Move it into the repository or add a mount through `ANSIBLE_RT_EXTRA` |
 
 ---
@@ -896,7 +971,7 @@ What it deliberately does not do:
 - The image contains no playbooks, inventory, keys or secrets. They come from your repository and your account at run time, so one image serves every user and rotating a key needs no rebuild.
 - Nothing persists in the container. Files written under `/work` land in your repository, and anything else is thrown away.
 - It does not touch the system Ansible on the host.
-- `localhost` and `delegate_to: localhost` in a playbook mean the **container**, not the jump host (see `design.md` §10.5 and open item OI-1 in `open-items.md`).
+- `localhost` and `delegate_to: localhost` in a playbook mean the **container**, not the jump host (see `docs/design.md` §10.5 and open item OI-1 in `docs/open-items.md`).
 
 #### What `/work` is
 
@@ -1086,7 +1161,7 @@ ansible-rt bash -c "ansible-inventory -i inventories/prod --list | jq -r '
 | Upgrade ansible-core minor | `CORE` in `resolve-deps.sh` and `ansible_core` in `execution-environment.yaml` | Full chain; new tag `<minor>-1` |
 | Roll back on the jump host | `tag` in `ansible-rt.cfg` | — |
 
-See design.md §7.5 for the full rules.
+See docs/design.md §7.5 for the full rules.
 
 ---
 

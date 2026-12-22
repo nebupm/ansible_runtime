@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# list-my-inventory: tabular view of every host, its group, address and connection type.
+# Usage: list-my-inventory [-i INVENTORY] [--vault-password-file F] [other ansible-inventory opts]
+set -euo pipefail
+{
+  printf 'GROUP\tHOST\tADDRESS\tCONNECTION\n'
+  ansible-inventory --list "$@" | jq -r '
+      ._meta.hostvars as $hv
+      | to_entries[]
+      | select(.key != "_meta" and ((.value.hosts // []) | length) > 0)
+      | .key as $g
+      | .value.hosts[]
+      | [$g, ., ($hv[.].ansible_host // "-"), ($hv[.].ansible_connection // "ssh")]
+      | @tsv' | sort
+} | column -t -s $'\t'

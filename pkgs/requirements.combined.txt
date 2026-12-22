@@ -1,0 +1,39 @@
+jsonschema  # from collection ansible.utils
+textfsm  # from collection ansible.utils
+ttp  # from collection ansible.utils
+xmltodict  # from collection ansible.utils
+netaddr>=0.10.1  # from collection ansible.utils
+hvac >= 1.2.1  # from collection community.hashi_vault
+urllib3 >= 1.15  # from collection community.hashi_vault
+boto3  # from collection community.hashi_vault
+botocore  # from collection community.hashi_vault
+azure-identity  # from collection community.hashi_vault
+vcf-sdk>=9.0.0.0  # from collection community.vmware
+infoblox-client==0.6.2  # from collection infoblox.nios_modules
+cryptography >= 3.1  # from collection microsoft.ad
+dnspython >= 2.0.0  # from collection microsoft.ad
+dpapi-ng  # from collection microsoft.ad
+krb5  # from collection microsoft.ad
+pyspnego[kerberos] >= 0.8.0  # from collection microsoft.ad
+sansldap  # from collection microsoft.ad
+pyVmomi>=8.0.3.0.1  # from collection vmware.vmware
+vmware-vcenter  # from collection vmware.vmware
+ansible-runner  # from collection user
+netaddr  # from collection user
+jmespath  # from collection user
+ansible-lint  # from collection user
+hvac  # from collection user
+infoblox-client  # from collection user
+pyvmomi  # from collection user
+requests  # from collection user
+pywinrm  # from collection user
+pypsrp  # from collection user
+requests  # from collection user
+requests_ntlm  # from collection user
+setuptools  # from collection user
+urllib3  # from collection user
+wheel  # from collection user
+sansldap  # from collection user
+pyspnego>=0.8.0  # from collection user
+dnspython  # from collection user
+dpapi-ng  # from collection user
