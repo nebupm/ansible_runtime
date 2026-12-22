@@ -21,6 +21,7 @@ This guide explains every script (**what it does, how to run it, its key failure
   - [tools/resolve-deps.sh](#toolsresolve-depssh)
   - [tools/generate-context.sh](#toolsgenerate-contextsh)
   - [tools/build-image.sh](#toolsbuild-imagesh)
+  - [tools/scan-image.sh](#toolsscan-imagesh)
   - [scripts/rt-selftest](#scriptsrt-selftest-inside-the-image)
   - [transfer/package-low.sh](#transferpackage-lowsh)
   - [bin/ansible-rt](#binansible-rt)
@@ -52,6 +53,7 @@ ansible-rt/
 │   ├── resolve-deps.sh
 │   ├── generate-context.sh
 │   ├── build-image.sh
+│   ├── scan-image.sh            Trivy vulnerability check of the built image (run after build-image.sh)
 │   └── bastion-check.sh         read-only host check (compare lab vs bastion)
 ├── transfer/
 │   ├── package-low.sh           HAND   build the air-gap transfer bundle
@@ -77,6 +79,7 @@ ansible-rt/
 | `tools/resolve-deps.sh` | Low-side OL9 build host | **Yes** (Galaxy, PyPI) | 2 |
 | `tools/generate-context.sh` | Low-side OL9 build host | Yes, first run only (installs ansible-builder) | 3 |
 | `tools/build-image.sh` | Low-side OL9 build host | **Yes** (base image, OL repos, PyPI, Galaxy) | 5 |
+| `tools/scan-image.sh` | Low-side OL9 build host | Yes, to update the Trivy database (`SKIP_DB_UPDATE=1` uses the cached one) | 5a |
 | `transfer/package-low.sh` | Low-side OL9 build host | Only for the optional Trivy DB | 7 |
 | `bin/ansible-rt` | High-side jump host (also usable on the low side for testing) | No | 6, 9 and daily use |
 | `rt-selftest` | Inside the image | No | 5, 7, 9 |
@@ -90,9 +93,10 @@ ansible-rt/
 
 ```bash
 sudo dnf install -y podman python3.12 git jq
+# required for the vulnerability check (tools/scan-image.sh):
+#   trivy (vuln scan)  https://github.com/aquasecurity/trivy
 # optional, recommended for the bundle:
 #   syft  (SBOM)       https://github.com/anchore/syft
-#   trivy (vuln scan)  https://github.com/aquasecurity/trivy
 #   gpg   (signing)    sudo dnf install -y gnupg2
 ```
 
@@ -141,7 +145,10 @@ flowchart TD
     E --> F["tools/build-image.sh 2.21-1"]
     F --> G{"rt-selftest passed?"}
     G -- no --> A
-    G -- yes --> H["transfer/package-low.sh"]
+    G -- yes --> SC["tools/scan-image.sh 2.21-1"]
+    SC --> SG{"No HIGH or CRITICAL findings?"}
+    SG -- no --> A
+    SG -- yes --> H["transfer/package-low.sh"]
     H --> I[["Physical media to the transfer team"]]
     I --> J["Transfer team verifies and pushes to Nexus"]
     J --> K["Jump host: pull, check IMAGE_ID, rt-selftest"]
@@ -158,7 +165,8 @@ git add -A                                              # 3. stage everything so
 git diff --cached -- pkgs/ context/                     #    review the baseline (see the table below)
 git commit -m "ansible-rt 2.21-1: initial release"      # 4. commit only after the review is clean
 tools/build-image.sh 2.21-1                             # 5. build + self-test
-transfer/package-low.sh localhost/ansible-rt:2.21-1 /media/transfer      # 6. bundle
+tools/scan-image.sh 2.21-1                              # 6. independent vulnerability check (Trivy)
+transfer/package-low.sh localhost/ansible-rt:2.21-1 /media/transfer      # 7. bundle
 ```
 
 **Why the review uses `git diff --cached` and why `git init` comes first**
@@ -241,7 +249,10 @@ flowchart TD
     C --> B["tools/build-image.sh with the next tag"]
     B --> T{"rt-selftest passed?"}
     T -- no --> S
-    T -- yes --> F["Optional functional test: syntax-check and ansible-lint"]
+    T -- yes --> SC["tools/scan-image.sh next tag"]
+    SC --> SG{"No HIGH or CRITICAL findings?"}
+    SG -- no --> S
+    SG -- yes --> F["Optional functional test: syntax-check and ansible-lint"]
     F --> P["transfer/package-low.sh"]
     P --> H[["Handover, Nexus push by the transfer team"]]
     H --> A["Jump host: pull, verify IMAGE_ID, rt-selftest, switch the tag in ansible-rt.cfg"]
@@ -277,6 +288,7 @@ tools/generate-context.sh
 git diff -- pkgs/ context/                                # review (what to look for: docs/design.md §7.4 Phase 4)
 git add -A && git commit -m "ansible-rt 2.21-2: <reason>"
 tools/build-image.sh 2.21-2                               # refuses a dirty tree or an existing tag; runs rt-selftest
+tools/scan-image.sh 2.21-2                               # independent Trivy check; a failure means do not package
 
 # 2. optional functional test with a copy of the playbooks (no secrets)
 export ANSIBLE_RT_REGISTRY=localhost ANSIBLE_RT_TAG=2.21-2     # the local build; see Scenario 1
@@ -323,7 +335,7 @@ flowchart TD
 |---|---|---|
 | Hand-maintained inputs | | `pkgs/requirements.yaml`, `pkgs/requirements.in`, `pkgs/bindep.in`, `execution-environment.yaml`, `scripts/`, `tools/`, `transfer/`, `bin/`, `docs/` |
 | Generated files | `pkgs/requirements.lock.yaml`, `pkgs/requirements.combined.txt`, `pkgs/requirements.txt`, `pkgs/bindep.txt`, `context/` | |
-| Data | `discovery/`, bundles that were never handed over (a partial bundle blocks a retry), the ansible-builder venv, pip and uv caches | The bundle of the shipped tag, until Nexus and the jump host are verified |
+| Data | `discovery/`, bundles that were never handed over (a partial bundle blocks a retry), the ansible-builder venv, pip, uv and Trivy caches, old scan reports (`~/.local/state/ansible-rt/scans`) | The bundle of the shipped tag, until Nexus and the jump host are verified |
 | Images | Local `localhost/ansible-rt` tags that were never shipped, dangling layers, build leftovers, optionally the base image | The previous shipped tag (rollback target); anything in Nexus (owned by the transfer team) |
 
 **Step 1: record the current state.**
@@ -343,7 +355,8 @@ rm -rf context discovery                                 # generate-context.sh c
 
 # tooling state
 rm -rf ~/.venvs/ansible-builder                          # recreated by the next generate-context.sh run
-rm -rf ~/.cache/pip ~/.cache/uv                          # forces fresh downloads
+rm -rf ~/.cache/pip ~/.cache/uv ~/.cache/trivy                          # forces fresh downloads
+rm -rf ~/.local/state/ansible-rt/scans                    # old Trivy reports
 
 # bundles that were never handed over (package-low.sh will not overwrite one)
 rm -rf /media/transfer/ansible-rt-<tag>
@@ -816,6 +829,79 @@ podman image inspect --format '{{.Id}}' localhost/ansible-rt:2.21-1
 
 ---
 
+### `tools/scan-image.sh`
+
+**1. What it does**
+
+It is an **independent vulnerability check** of an image that `tools/build-image.sh` has already built and self-tested. It reads the image and never changes, re-tags or deletes it, and `build-image.sh` does not call it. Run it as its own step, after the build and before packaging.
+
+| Step | Action |
+|---|---|
+| 1 | Checks that `trivy`, `podman` and `jq` exist and that the image exists locally |
+| 2 | Exports the image to a temporary OCI archive (no Podman socket needed) |
+| 3 | Runs `trivy image` for vulnerabilities at the chosen severities, writes a JSON report, then a readable table from the same database |
+| 4 | Counts findings from the JSON report and decides **pass or fail** from that count |
+| 5 | Writes a summary (image, image ID, severities, Trivy version, counts) next to the reports |
+
+The default policy fails on **HIGH and CRITICAL findings that have a fix available**. Findings with no fix yet (typical for base-image packages) are ignored, because they cannot be acted on. Both settings can be changed.
+
+| Exit code | Meaning | What to do |
+|---|---|---|
+| 0 | No findings at or above the severity | Continue to packaging |
+| 1 | Findings at or above the severity | Do not package this image. Read the table, update the inputs and rebuild with a new tag, or record an accepted risk in `.trivyignore` |
+| 2 | The scan could not run (missing tool or image, Trivy error such as a failed database download) | Fix the cause and run it again. This is never treated as a pass |
+
+Reports go **outside the repository**, to `~/.local/state/ansible-rt/scans/` by default. If they were written into the repository, the untracked files would make `build-image.sh` refuse the next build, because it requires a clean Git tree. Each run writes `trivy-<tag>-<UTC time>.json`, `.txt` (table) and `.summary.txt`.
+
+**2. How to run it**
+
+On the low-side build host, after `tools/build-image.sh <tag>` succeeds:
+
+```bash
+tools/scan-image.sh 2.21-1
+```
+
+These environment overrides are available:
+
+```bash
+IMAGE_NAME=localhost/ansible-rt            # image name used by build-image.sh
+SEVERITY=HIGH,CRITICAL                     # severities that fail the check (for example CRITICAL only)
+IGNORE_UNFIXED=1                           # 0 also counts findings that have no fix yet
+SKIP_DB_UPDATE=1                           # use the cached Trivy database, no network
+REPORT_DIR=~/.local/state/ansible-rt/scans # where the reports are written
+```
+
+**Accepted risks.** A finding that cannot be fixed and has been judged acceptable is listed in `.trivyignore` at the repository root, one CVE ID per line, each with a comment that says why and until when. The file is read automatically. Commit it, so the exception is reviewed like any other change:
+
+```
+# CVE-2026-0000  not reachable: the affected feature is not used by ansible-rt. Review by 2027-03-01.
+CVE-2026-0000
+```
+
+**3. Key failure points**
+
+| Failure | Symptom | Fix |
+|---|---|---|
+| Trivy not installed | `ERROR: trivy not found on PATH` (exit 2) | Install it (see Prerequisites) |
+| Image not built | `ERROR: ... not found locally` (exit 2) | Run `tools/build-image.sh <tag>` first, and use the same `IMAGE_NAME` |
+| Database download fails | `ERROR: trivy failed to scan ...` (exit 2) | Fix the proxy or registry access (the build host needs internet for the Trivy database). With a database cached by an earlier run, use `SKIP_DB_UPDATE=1` |
+| Findings reported | `FAIL: N finding(s)` (exit 1) | Read the `.txt` report. Update the dependency or refresh the base image, then rebuild with a new tag. Only for a justified exception, add the CVE to `.trivyignore` |
+| Counts differ from `trivy.json` in the bundle | Different totals | Expected. `package-low.sh` runs its own informational scan with Trivy's defaults (all severities, unfixed findings included). The pass/fail decision is this script's |
+| Next build refuses to run | `ERROR: uncommitted changes` after a scan | Reports were redirected into the repository with `REPORT_DIR`. Point it outside the repository again |
+| Result changed with no code change | A new CVE was published, or the database moved | Normal. The scan reflects the database at the time of the run. Re-scan before each release |
+
+**4. Running it manually**
+
+```bash
+podman save --format oci-archive -o /tmp/ansible-rt-2.21-1.oci.tar localhost/ansible-rt:2.21-1
+trivy image --input /tmp/ansible-rt-2.21-1.oci.tar --scanners vuln \
+  --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+echo $?          # 0 = pass; 1 = findings (Trivy also returns non-zero on its own errors)
+rm /tmp/ansible-rt-2.21-1.oci.tar
+```
+
+---
+
 ### `scripts/rt-selftest` (inside the image)
 
 **1. What it does**
@@ -886,7 +972,7 @@ It turns a built image into a self-contained, verifiable bundle for the air gap:
 | 5 | Records the contents in human-readable form | `CONTENTS.txt` (ansible version, collections, pip list) |
 | 6 | Archives the exact Git tree, including the wrapper | `source.tar.gz`, `SOURCE_REVISION` |
 | 7 | SBOM, if `syft` is installed | `sbom.spdx.json` |
-| 8 | Vulnerability scan, if `trivy` is installed | `trivy.json` |
+| 8 | Vulnerability scan, if `trivy` is installed (informational only: it does not stop packaging; the pass/fail check is `tools/scan-image.sh`) | `trivy.json` |
 | 9 | Checksums of every file | `SHA256SUMS` |
 | 10 | GPG detached signature, if `GPG_KEY` is set | `SHA256SUMS.asc` |
 
