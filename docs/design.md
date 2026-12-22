@@ -2,644 +2,453 @@
 
 | | |
 |---|---|
-| **Status** | Draft 1.0: manual operation |
+| **Status** | Draft 2.0: GitOps-controlled build on the low side, shared multi-user runtime on the high side |
 | **Date** | December 2026 |
-| **Scope** | Build, transfer and use of a containerised Ansible control runtime across an air gap |
-| **Companion** | `README.md` (operator guide for every script and release scenario), `open-items.md` (future work, risks and open decisions) |
+| **Companions** | `README.md` (operator guide by role, script reference), `docs/open-items.md` (resolutions, implementation actions, open decisions, risks) |
 
 ---
 
 ## 1. Purpose and scope
 
-This document describes how the team builds, packages, transfers and runs a self-contained Ansible control runtime as a Podman container image. The aim is to let the team upgrade the Ansible version used for its own automation **without touching the system-wide Ansible and Python installation** on the jump host, which other projects depend on.
+`ansible-rt` is a self-contained Ansible control runtime delivered as a Podman image. It lets the team control and upgrade its own Ansible, Python libraries and collections **without touching the system-wide Ansible and Python** on the jump host, which other projects depend on.
 
-**In scope:** image content and dependency management, the build approach, packaging for the air gap, the interface with the team that moves media to the high side, runtime use on the jump host (including availability to all users), the three release scenarios, and platform compatibility.
+The design covers four things:
+- how package versions in the image are controlled and updated (§7)
+- how the image is resolved, generated, built and self-tested on the low side under Git control (§6, §7)
+- how it crosses the air gap (§8)
+- how **all users** of the jump host share one installation (§9)
 
-Future work (GitOps automation), risks and open decisions are tracked in `open-items.md`.
-
-At this stage the whole process is **manual**. Each step is a script that a person runs and whose output a person reviews. `README.md` documents every script's purpose, usage, failure points and manual equivalent.
+Inventory management (YAML in Git) and the high-side Nexus operation (owned by the transfer team) are out of scope. High-side automation is also out of scope: adoption on the jump host is a manual administrator task.
 
 ---
 
-## 2. Background and constraints
+## 2. Constraints
 
 | Area | Constraint |
 |---|---|
-| Network separation | Air gap between low side (internet access) and high side (none). Artefacts cross on external media, carried physically and handed to a separate team. |
-| Low-side build host | Oracle Linux 9 with Podman. Has internet access to `container-registry.oracle.com`, PyPI and Ansible Galaxy. |
-| High-side registry | Sonatype Nexus, operated by another team. |
-| High-side jump host | Oracle Linux 8 today, with an upgrade to Oracle Linux 9 planned. Hosts other projects that depend on the system-wide Ansible and Python, which must not change. All managed VMs are reachable from it. |
-| Managed Windows estate | Windows 10/11, managed over **OpenSSH** with key-pair authentication. |
-| Managed Linux estate | Oracle Linux 8, 9 and 10, managed over SSH with key-pair authentication. |
-| Integrations | HashiCorp Vault, Infoblox NIOS, Microsoft Active Directory, Podman on managed hosts, VMware vSphere. |
-| Inventory | YAML in Git (decided). |
+| Air gap | Low side has internet access; high side has none. Media are carried physically and handed to a separate transfer team |
+| Low side | One Oracle Linux 9 build host with Podman. It is also the CI runner. Internet access to `container-registry.oracle.com`, PyPI and Ansible Galaxy |
+| High side | Sonatype Nexus (transfer team). One jump host, Oracle Linux 8 today and OL9 later, used by **several users at once**. Other projects on it depend on the system Ansible and Python |
+| Managed estate | OL 8/9/10 and Windows 10/11, all over SSH with key-pair authentication |
+| Integrations | HashiCorp Vault, Infoblox NIOS, Microsoft AD, Podman on managed hosts, VMware vSphere |
 
 ---
 
-## 3. Goals and non-goals
-
-| ID | Goal |
-|---|---|
-| G1 | Isolate the team's Ansible runtime completely from system packages on the jump host. |
-| G2 | Reproducible builds: the same Git commit produces a functionally identical image. |
-| G3 | Every artefact crossing the air gap is reviewable and verifiable, with a provable identity. |
-| G4 | Familiar CLI: `ansible`, `ansible-playbook`, `ansible-lint` and custom tools are invoked much as they are today. |
-| G5 | Simple, low-risk upgrade and rollback. |
-| G6 | No change needed to the image or the process when the jump host moves from OL8 to OL9. |
-| G7 | One installation serves every user on the jump host. Users keep their playbooks and inventory in their own repositories and supply them on the command line (§10.7). |
-
-**Non-goals:** AWX/AAP adoption, `ansible-navigator`, dynamic inventory, operation of the high-side registry, CI/CD or GitOps automation.
-
----
-
-## 4. Solution overview
+## 3. Solution overview
 
 ```
-LOW SIDE  (OL9 build host, internet)
-  pkgs/requirements.yaml / pkgs/requirements.in / pkgs/bindep.in    hand-maintained
-        │  tools/resolve-deps.sh  (ansible-galaxy + ansible-builder introspect + uv)
-        ▼
-  pkgs/requirements.lock.yaml / pkgs/requirements.txt / pkgs/bindep.txt    generated, committed
-        │  tools/generate-context.sh  (ansible-builder create)
-        ▼
-  context/  (Containerfile + _build/)                          generated, committed, reviewed
-        │  tools/build-image.sh <tag>  (podman build + rt-selftest)
-        ▼
-  localhost/ansible-rt:<tag>
-        │  tools/scan-image.sh <tag>  (Trivy vulnerability check; must pass before packaging)
-        │  transfer/package-low.sh
-        ▼
-  transfer bundle  (OCI archive, IMAGE_ID, SBOM, scan, source, SHA256SUMS[.asc])
-═══════════════════════════════ physical media ════════════════════════════════
+LOW SIDE  (OL9 build host = CI runner, internet)
+  Maintainer: branch, edit inputs only ──► merge request
+     MR pipeline:  regenerate (resolve-deps.sh, generate-context.sh, bot commit if changed)
+                   verify (no hand-edited generated files, no context drift)
+                   build-image.sh mr-<id>  (includes rt-selftest)  →  scan-image.sh
+  Review and approval ──► merge to protected main
+  Release manager: protected Git tag <tag> ──► release pipeline:
+                   build-image.sh <tag>  →  scan-image.sh  →  package-low.sh → staging
+  Release manager: verify, sign SHA256SUMS, copy bundle to media
+  Schedules:       dependency refresh MR (monthly) · re-scan of released images (weekly)
+══════════════════════════════ physical media ══════════════════════════════
 HIGH SIDE  (air-gapped)
-  Transfer team: verify checksums/signature ──► push to Nexus (Docker hosted repo)
-        │  podman pull
-        ▼
-  Jump host (OL8 → OL9)    bin/ansible-rt ──► podman run --rm  (host network)
-        │  OpenSSH, key auth                       │  HTTPS
-        ▼                                          ▼
-  OL 8/9/10 VMs, Windows 10/11 VMs           Vault, Infoblox, vCenter, AD
+  Transfer team: verify ──► push to Nexus
+  Administrator: pull into the shared store /opt/ansible-rt/storage, verify IMAGE_ID,
+                 set the active tag in /opt/ansible-rt/bin/ansible-rt.cfg
+  Every user:    ansible-rt <command>  ──►  podman run --rm as that user
+                 (own repository at /work, own keys, host network)
+                     │ SSH                               │ HTTPS
+                     ▼                                   ▼
+        OL 8/9/10 and Windows 10/11 VMs        Vault, Infoblox, vCenter, AD
 ```
 
-The image carries its own Python 3.12, ansible-core, collections, Python libraries and helper tools. The jump host needs only Podman, Git and Bash. Every invocation runs a short-lived container that shares the jump host's network stack, so from the managed VMs' point of view nothing changes.
+The image carries Python 3.12, ansible-core, collections, Python libraries and helper tools. The jump host needs only Podman, `fuse-overlayfs`, Git and Bash. Each command runs a short-lived container as the invoking user and shares the jump host's network stack, so managed VMs see no difference.
 
 ---
 
-## 5. Runtime image design
+## 4. Key decisions
 
-### 5.1 Base image
+| ID | Decision | Section |
+|---|---|---|
+| D1 | **Hybrid build.** ansible-builder resolves dependencies and generates the build context; plain `podman build` builds from the committed context | §6 |
+| D2 | **Git is the only way to change the image.** Package versions change only through a reviewed, approved merge request. Lock files and the build context are produced by the pipeline, never by hand | §7 |
+| D3 | **Releases are protected Git tags.** Tag name = image tag. The release pipeline builds, self-tests, scans and packages; a person signs and carries the media | §7.3, §8 |
+| D4 | **Updates are deliberate or scheduled, never implicit.** A scheduled job proposes refreshes as merge requests; nothing is merged automatically | §7.1 |
+| D5 | **One shared installation per jump host.** One wrapper, one configuration, one read-only image store for all users. No per-user installation | §9 |
+| D6 | **The shared store uses Podman's documented sharing mechanism**: root-owned store, `force_mask = "shared"`, `fuse-overlayfs`, and a dedicated storage configuration for ansible-rt runs that leaves the host's global Podman configuration untouched | §9.2 |
+| D7 | **Controller-side work runs in the container.** Tasks that must change the jump host itself address it over SSH as a managed node | §9.6 |
+| D8 | **Tags are immutable**, `latest` is never used, and the administrator keeps the current and previous tag for rollback | §5.3, §9.3 |
 
-`container-registry.oracle.com/os/oraclelinux:9-slim`, pinned by digest for release builds. The reasons for this choice:
-- It is the same vendor and OS family as the hosts.
-- It matches the OL9 build host.
-- It is supported on the OL8 jump host (§11).
-- The `slim` variant ships `microdnf` and keeps the image small.
+---
 
-### 5.2 Python and Ansible versions
+## 5. Runtime image
+
+### 5.1 Base, Python and ansible-core
 
 | Component | Choice | Rationale |
 |---|---|---|
-| Python | `python3.12` from OL9 AppStream | ansible-core 2.20 and later require Python ≥ 3.12 on the controller. 2.21 supports 3.12 to 3.14. |
-| ansible-core | `2.21.x` | 2.21 restores `ansible.builtin.dnf` on EL8 managed nodes (broken in 2.17 to 2.20), provided Python ≥ 3.9 is installed on those nodes (§12). |
+| Base | `container-registry.oracle.com/os/oraclelinux:9-slim`, pinned by digest | Same vendor and OS family as the hosts and the build host; supported on the OL8 jump host (§10); small (`microdnf`) |
+| Python | `python3.12` from OL9 AppStream | ansible-core 2.20+ requires Python ≥ 3.12 on the controller; 2.21 supports 3.12 to 3.14 |
+| ansible-core | `2.21.x` | Restores `ansible.builtin.dnf` on EL8 managed nodes (with Python ≥ 3.9 on those nodes) |
 
-### 5.3 Image contents
+### 5.2 Contents and conventions
 
-| Layer | Content |
+| Item | Content |
 |---|---|
-| OS | OL9 slim, `openssh-clients`, `rsync`, `git-core`, `jq`, `util-linux`, `ca-certificates` (plus anything collections declare in bindep) |
-| Interpreter | `/usr/bin/python3.12` |
-| Ansible | ansible-core 2.21.x, ansible-runner, ansible-lint |
-| Collections | Exactly the set in `pkgs/requirements.lock.yaml` (§8) |
-| Python libraries | Exactly the set in `pkgs/requirements.txt` (§8) |
-| Helper tools | `/usr/local/bin/rt-selftest`, `/usr/local/bin/list-my-inventory`, plus any future tools added to `scripts/` |
-| Metadata | `/etc/ansible-rt/requirements.lock.yaml`, used by the self-test. OCI labels for title, version, Git revision and build time. |
+| Collections | Exactly `pkgs/requirements.lock.yaml` |
+| Python libraries | Exactly `pkgs/requirements.txt` |
+| OS packages | `openssh-clients`, `rsync`, `git-core`, `jq`, `util-linux`, `ca-certificates`, plus what collections declare (`pkgs/bindep.txt`) |
+| Tools | `rt-selftest`, `list-my-inventory` and anything else in `scripts/` |
+| Metadata | `/etc/ansible-rt/requirements.lock.yaml` (used by `rt-selftest`); OCI labels `version`, `revision`, `created` |
+| Environment | `ANSIBLE_HOME=/tmp/.ansible`, `ANSIBLE_LOCAL_TEMP=/tmp/.ansible/tmp`, `XDG_CACHE_HOME=/tmp/.cache` (writable for any UID); `REQUESTS_CA_BUNDLE=/etc/pki/tls/certs/ca-bundle.crt` (so hvac and infoblox-client use the system trust store) |
 
-### 5.4 Runtime conventions baked into the image
+The image deliberately contains **no** inventory, playbooks, secrets, SSH keys or CA certificates. Everything user-specific is supplied at run time, which is what lets one image serve every user. It is also why the store's world-readable permission model (§9.2) is acceptable.
 
-| Variable | Value | Why |
+### 5.3 Tags and labels
+
+Tags take the form `<ansible-core major.minor>-<build>`: `2.21-1`, `2.21-2` (refresh), `2.22-1` (core upgrade). A release tag is created once, as a protected Git tag, and is never rebuilt or reused. Merge-request builds use throwaway tags (`mr-<id>-<sha>`) that never leave the build host.
+
+---
+
+## 6. Build: hybrid approach
+
+### 6.1 How it works
+
+ansible-builder's value is **dependency discovery**: collections declare their own Python and system requirements, and `ansible-builder introspect` merges them with ours. In the hybrid approach, ansible-builder is used only to *generate*; Podman *builds*.
+
+| Step | Tool | Output |
 |---|---|---|
-| `ANSIBLE_HOME` | `/tmp/.ansible` | Writable for any UID. The container runs as the invoking user (`--userns=keep-id`), whose home is not writable inside. |
-| `ANSIBLE_LOCAL_TEMP` | `/tmp/.ansible/tmp` | Same reason. |
-| `XDG_CACHE_HOME` | `/tmp/.cache` | ansible-lint cache. |
-| `REQUESTS_CA_BUNDLE` | `/etc/pki/tls/certs/ca-bundle.crt` | `requests`-based libraries (hvac, infoblox-client) otherwise use certifi's bundled CA list and reject internal certificates. |
+| Resolve | `tools/resolve-deps.sh`: `ansible-galaxy` (collections and their collection dependencies), `ansible-builder introspect` (declared Python/OS deps), `uv pip compile` (pins for CPython 3.12, x86_64, `manylinux_2_28`) | Lock files in `pkgs/` |
+| Generate | `tools/generate-context.sh`: `ansible-builder create` | `context/` (Containerfile + `_build/`) |
+| Build | `tools/build-image.sh`: `podman build` from `context/`, then `rt-selftest` | Image `localhost/ansible-rt:<tag>` |
+| Scan | `tools/scan-image.sh`: Trivy; fails on HIGH/CRITICAL findings with a fix; exceptions in a committed `.trivyignore` | Pass/fail plus report |
+| Package | `transfer/package-low.sh` | Transfer bundle (§8) |
 
-**Deliberately not in the image:** inventory, playbooks, secrets, SSH keys, vault passwords and internal CA certificates. All of these are supplied at runtime from the jump host (§10). As a result, the image is the same for every environment, and rotating a key or CA never requires a rebuild.
+The generated `context/` is committed. Reviewers therefore see the exact Containerfile that produced each image, and ansible-builder is not needed to rebuild a commit.
 
-### 5.5 Naming, tagging and labels
+### 6.2 Inputs and generated files
 
-The image name is `ansible-rt`, and tags take the form `<ansible-core major.minor>-<build>`:
-
-| Tag | Meaning |
-|---|---|
-| `2.21-1` | First build on ansible-core 2.21 |
-| `2.21-2` | Same core minor; collections, libraries or base image refreshed |
-| `2.22-1` | ansible-core minor upgrade |
-
-Tags are **immutable** once shipped, and `latest` is never used. `tools/build-image.sh` refuses to overwrite an existing tag and stamps these labels: `org.opencontainers.image.version`, `.revision` (Git commit) and `.created`.
-
----
-
-## 6. Build approaches considered
-
-### 6.1 ansible-builder
-
-`ansible-builder` is a Python tool that turns a declarative definition (`execution-environment.yaml`, schema v3) into a container build. Its key capability is **dependency discovery**. Collections declare their own Python requirements (`pkgs/requirements.txt`) and system packages (`pkgs/bindep.txt`). ansible-builder's `introspect` step finds these across every installed collection and merges them with the user's own lists.
-
-It works in two phases. `ansible-builder create` only renders a build context: a generated multi-stage `Containerfile` plus a `_build/` directory holding the requirement files and helper scripts. `ansible-builder build` runs `create` and then invokes Podman.
-
-The generated Containerfile has four stages:
-
-| Stage | Purpose |
-|---|---|
-| base | Base image plus the Python interpreter |
-| galaxy | Installs the collections |
-| builder | Has compilers; introspects collection dependencies and builds Python wheels |
-| final | Copies in only the installed results. Packages marked `[compile]` in bindep never reach the final image. |
-
-Customisation is done through hooks: `additional_build_steps` (`prepend_base`, `append_final`, and so on) and `additional_build_files`.
-
-**Strengths:** automatic, collection-aware dependency resolution; an image layout compatible with AAP and `ansible-navigator` if those are adopted later; a standard, documented format.
-
-**Weaknesses:** an extra tool in the build path. The real Containerfile is hidden behind a YAML abstraction unless deliberately exposed. Its output can change between ansible-builder versions.
-
-### 6.2 Hybrid (selected)
-
-ansible-builder is used as a **dependency resolver and Containerfile generator**, never as the build tool:
-- `ansible-builder introspect` resolves collection-declared dependencies into committed lock files.
-- `ansible-builder create` renders a plain build context, which is **committed to Git and reviewed** like code.
-- The image is built from that committed context with **plain `podman build`**.
-
-### 6.3 Comparison
-
-| Criterion | ansible-builder (`build`) | **Hybrid** |
+| File | Kind | Changed by |
 |---|---|---|
-| Collection dependency discovery | Automatic | **Automatic** |
-| Exact build instructions visible in Git | No (generated at build time) | **Yes (committed `context/`)** |
-| Tooling required at build time | ansible-builder + Podman | **Podman** |
-| Reviewable diff on every change | Partial (inputs only) | **Yes (inputs, locks and Containerfile)** |
-| Protection against generator-version drift | No | **Yes (output diff is reviewed)** |
-| AAP / navigator compatible image | Yes | **Yes** |
-| Evidence for air-gap reviewers | Weak | **Strong** |
+| `pkgs/requirements.yaml` (collections), `pkgs/requirements.in` (Python), `pkgs/bindep.in` (OS) | Input | Maintainer, via merge request |
+| `execution-environment.yaml` (base image digest, Python, build hooks), `scripts/` | Input | Maintainer, via merge request; the refresh job for the base digest |
+| `.trivyignore` (accepted vulnerabilities, each with a reason and review date) | Input | Maintainer, via merge request; security approval |
+| `pkgs/requirements.lock.yaml`, `pkgs/requirements.combined.txt`, `pkgs/requirements.txt`, `pkgs/bindep.txt` | Generated | Pipeline (bot commit) only |
+| `context/` | Generated | Pipeline (bot commit) only |
 
-### 6.4 Decision
+### 6.3 Rules
 
-**The hybrid approach is adopted.** It keeps ansible-builder's automatic dependency resolution, which is the hardest part to get right by hand. It also gives reviewers the exact Containerfile that produced the image, and it removes ansible-builder from the build step. The Containerfile is always the generated `context/Containerfile`; there is no hand-written alternative. If ansible-builder is unavailable, the committed `context/` can still be built with Podman, but dependencies and the context cannot be regenerated until it is restored.
+- Generated files are never edited by hand. To change them, change an input; the pipeline regenerates.
+- Customisations to the Containerfile go in `additional_build_steps` in `execution-environment.yaml`, never in `context/`.
+- Every image maps to exactly one commit (`revision` label, `SOURCE_REVISION` in the bundle).
+- Nothing is packaged without passing `rt-selftest` and the scan.
 
 ---
 
-## 7. Hybrid approach in detail
+## 7. Package update control (GitOps)
 
-### 7.1 Principles
+### 7.1 Control model
 
-| ID | Principle |
+Control is layered. Each layer answers a different question.
+
+| Question | Control |
 |---|---|
-| P1 | **Inputs are hand-maintained; outputs are generated.** A generated file is never edited by hand. To change it, change an input and regenerate. |
-| P2 | **Everything that determines the image is in Git:** inputs, lock files and the generated `context/`. |
-| P3 | **ansible-builder generates; Podman builds.** The build step depends only on the committed context. |
-| P4 | **One change, one commit, one tag.** Every shipped image maps to exactly one Git commit (enforced by the `revision` label and `SOURCE_REVISION` in the bundle). |
-| P5 | **Nothing leaves the low side without passing `rt-selftest` and the Trivy scan (Phase 5a).** The release procedure enforces this; `package-low.sh` does not check the scan result. |
+| **What may change?** | The inputs. A direct dependency pinned exactly (`==` in `requirements.in`, an exact version in `requirements.yaml`) is frozen. A range lets it move only within that range. Direct collections are pinned exactly; Python libraries may use ranges where moving is acceptable |
+| **What is in the image?** | The lock files and `context/`. Every build uses only what is committed |
+| **When does it change?** | Only when a merge request changing lock files is merged. There are three sources: a maintainer's deliberate change, the monthly refresh MR, and an urgent security MR |
+| **Who approves?** | Code owners of `pkgs/`, `execution-environment.yaml` and `.trivyignore` (security sign-off for `.trivyignore`). The protected `main` branch requires an approval and a green pipeline |
+| **What exactly moved?** | The MR diff of the lock files, plus `requirements.combined.txt` naming the collection that pulled each Python package in. Between releases: `git diff <prev-tag> <new-tag> -- pkgs/ context/`, plus a diff of `CONTENTS.txt` and the SBOM of the two bundles |
+| **When is it shipped?** | Only when a release manager creates a protected Git tag |
 
-### 7.2 File roles
+**Minimal-change resolution.** For an ordinary change, only what the change requires should move. `resolve-deps.sh` compiles into the existing `pkgs/requirements.txt`, and `uv` keeps the versions already pinned there unless asked to upgrade. The monthly job needs a refresh mode that upgrades (IA-4), and the output must be byte-identical when nothing changed, so that an empty refresh produces no MR (IA-14). Direct collections are pinned, so they move only when the maintainer edits them. Transitive collections can move to the newest version their parents allow, which the lock-file diff exposes.
 
-| File | Kind | Produced by | Consumed by |
-|---|---|---|---|
-| `pkgs/requirements.yaml` | Hand-maintained | Team | `resolve-deps.sh` |
-| `pkgs/requirements.in` | Hand-maintained | Team | `resolve-deps.sh` |
-| `pkgs/bindep.in` | Hand-maintained | Team | `resolve-deps.sh` |
-| `execution-environment.yaml` | Hand-maintained | Team | `generate-context.sh` |
-| `scripts/*` | Hand-maintained | Team | `generate-context.sh` (copied into `context/_build/scripts`) |
-| `pkgs/requirements.lock.yaml` | Generated | `resolve-deps.sh` | `generate-context.sh`; baked into image for `rt-selftest` |
-| `pkgs/requirements.combined.txt` | Generated | `resolve-deps.sh` | Review only (provenance: which collection asked for what) |
-| `pkgs/requirements.txt` | Generated | `resolve-deps.sh` | `generate-context.sh` |
-| `pkgs/bindep.txt` | Generated | `resolve-deps.sh` | `generate-context.sh` |
-| `context/` | Generated | `generate-context.sh` | `build-image.sh` |
+**OS packages** are not version-pinned. They are fixed by the base image digest and by the moment the release image is built. Because a release tag is built once and never rebuilt, the shipped image *is* the frozen record. Its SBOM and the bundle diff show what moved.
 
-### 7.3 Tool responsibilities
+### 7.2 Repository, roles and identities
 
-| Tool | Responsibility | Where |
+| Role | Who | Rights |
 |---|---|---|
-| `ansible-galaxy` | Resolve collections, including collection-to-collection dependencies | Low side, `resolve-deps.sh` |
-| `ansible-builder introspect` | Collect the Python and system dependencies each collection declares, merged with ours | Low side, `resolve-deps.sh` |
-| `uv pip compile` | Pin the full Python dependency tree for CPython 3.12 on x86_64 glibc | Low side, `resolve-deps.sh` |
-| `ansible-builder create` | Render the build context | Low side, `generate-context.sh` |
-| `podman build` | Build the image from the committed context | Low side, `build-image.sh` |
-| `trivy image` | Independent vulnerability check of the built image | Low side, `scan-image.sh` |
-| `rt-selftest` | Prove image completeness | Inside the image, on both sides |
-| `podman save` / `sha256sum` / `gpg` | Package and seal the transfer bundle | Low side, `package-low.sh` |
-| `bin/ansible-rt` | Run tools from the image on the jump host | High side |
+| Maintainer | Team members | Branches and merge requests; edit inputs only |
+| Code owner / approver | Named team members; security for `.trivyignore` | Approve MRs touching `pkgs/`, `execution-environment.yaml`, `.trivyignore`, `scripts/` |
+| Release manager | Named team members | Create protected release tags; read the staging area; hold the bundle signing key |
+| Pipeline bot | Service identity of the CI runner | Push generated-file commits to MR branches (never to `main`); open refresh MRs |
+| Build host administrator | Platform team | Runner account, disk, Trivy cache, Podman storage of the runner |
 
-### 7.4 End-to-end procedure
+Nobody builds images by hand on the build host. The runner account is the only builder, so there is one Podman storage, one set of caches and one ansible-builder installation.
 
-The low-side commands below are run from the repository root on the OL9 build host.
+### 7.3 Pipelines
 
-**Phase 0: Discovery (one-off, on the current high-side jump host).** Establish what the existing automation actually uses:
+**Merge request pipeline** (every MR, serialised on the runner):
 
-```bash
-tools/discover-usage.sh          # writes ./discovery/
-```
+| Stage | What runs | Fails when |
+|---|---|---|
+| regenerate | If the newest maintainer commit changed `pkgs/*.yaml`/`pkgs/*.in` or the core version: `resolve-deps.sh`. If inputs, lock files, `execution-environment.yaml` or `scripts/` changed: `generate-context.sh`. If anything changed, a bot commit is pushed to the branch and this pipeline stops; the new commit starts a fresh pipeline | Resolution fails |
+| verify | Generated files changed only in bot commits; `generate-context.sh` on the committed lock files produces no diff in `context/` (no drift, no hand edits) | A generated file was edited by a person, or the context drifts |
+| build | `build-image.sh mr-<id>-<sha>` (includes `rt-selftest`) | Build or self-test fails |
+| scan | `scan-image.sh mr-<id>-<sha>` | HIGH/CRITICAL findings with a fix, not covered by `.trivyignore` |
+| report | Publishes the lock-file diff against `main` and the scan summary on the MR | — |
+| cleanup | Removes the `mr-` image | — |
 
-The results feed Phase 1. Review `discovery/collections-used.txt` and `discovery/pip-freeze.txt`. The discovery output is a short text report and can be transcribed or carried across under normal transfer rules.
+**Release pipeline** (protected tag on `main`):
 
-**Phase 1: Declare.** Edit only the hand-maintained inputs: `pkgs/requirements.yaml` (collections), `pkgs/requirements.in` (direct Python needs), `pkgs/bindep.in` (OS packages), and `execution-environment.yaml` (base image, Python, build hooks) when needed.
+| Stage | What runs | Fails when |
+|---|---|---|
+| guard | Tag format `^[0-9]+\.[0-9]+-[0-9]+$`; major.minor matches the ansible-core pin in `pkgs/requirements.txt`; tagged commit is on `main`; no bundle exists yet for the tag | Any check fails |
+| build | `build-image.sh <tag>` (includes `rt-selftest`) | Build or self-test fails |
+| scan | `scan-image.sh <tag>` with a fresh vulnerability database | Findings |
+| package | `package-low.sh localhost/ansible-rt:<tag> <staging>` | Packaging fails |
+| report | Diff against the previous release: `git diff`, `CONTENTS.txt`, SBOM package list | — |
 
-**Phase 2: Resolve and lock.**
+The release manager then checks the report, signs `SHA256SUMS` with their own key (§8.2), copies the bundle to media and hands it over.
 
-```bash
-tools/resolve-deps.sh
-```
+**Scheduled pipelines:**
 
-This writes `pkgs/requirements.lock.yaml`, `pkgs/requirements.combined.txt`, `pkgs/requirements.txt` and `pkgs/bindep.txt`.
+| Schedule | What runs | Outcome |
+|---|---|---|
+| Dependency refresh, monthly | On a new branch: `resolve-deps.sh` in refresh mode (upgrades within ranges), base image digest updated to the current `oraclelinux:9-slim`, `generate-context.sh` | If anything changed, a refresh MR goes through the normal MR pipeline and review. Nothing merges automatically |
+| Re-scan, weekly | `scan-image.sh` on the current and previous released tags with a fresh database | On failure, the team is notified and raises a refresh or security MR |
+| Housekeeping, weekly | Prune dangling images, build cache and old `mr-` tags; keep the last two release images for re-scan | — |
 
-**Phase 3: Generate the context.**
+### 7.4 Build runner
 
-```bash
-tools/generate-context.sh        # rm -rf context; ansible-builder create
-```
-
-**Phase 4: Review and commit.** Review the full diff before committing:
-
-```bash
-git diff -- pkgs/requirements.lock.yaml pkgs/requirements.txt pkgs/bindep.txt context/
-```
-
-| Check | Look for |
-|---|---|
-| `pkgs/requirements.lock.yaml` | Expected collections only, sensible version movements |
-| `pkgs/requirements.combined.txt` | New Python packages and the collection that introduced each one |
-| `pkgs/requirements.txt` | Major-version jumps, unexpected new packages |
-| `pkgs/bindep.txt` | New OS packages |
-| `context/Containerfile` | Changes not explained by the inputs, which would indicate generator drift |
-| `context/BUILDER_VERSION` | Any change of ansible-builder version |
-
-Then commit:
-
-```bash
-git add -A && git commit -m "ansible-rt 2.21-2: <reason>"
-```
-
-**Phase 5: Build and self-test.**
-
-```bash
-tools/build-image.sh 2.21-2      # refuses a dirty tree or an existing tag; runs rt-selftest
-```
-
-**Phase 5a: Vulnerability scan.** An independent check after the build. It is a separate script, `build-image.sh` does not call it, and it never changes or deletes the image:
-
-```bash
-tools/scan-image.sh 2.21-2       # exit 0 pass, 1 findings, 2 the scan could not run
-```
-
-| Aspect | Decision |
-|---|---|
-| Policy | Fails on HIGH and CRITICAL findings **that have a fix available**. Findings with no fix are ignored, because they cannot be acted on. `SEVERITY` and `IGNORE_UNFIXED` override this |
-| Accepted risks | A CVE that cannot be fixed and has been judged acceptable goes in `.trivyignore` at the repository root with a reason and a review date. It is committed, so the exception is reviewed like any other change |
-| A scan error | Exit 2, never a pass. The pass or fail decision is made from the JSON report, not from Trivy's exit code |
-| Reports | Written outside the repository (`~/.local/state/ansible-rt/scans/`), so they never make the Git tree dirty and block the next `build-image.sh` |
-| Failure response | Do not package. Update the inputs or refresh the base image digest and rebuild with a new tag (tags are immutable), or record an accepted risk |
-| Relation to the bundle | `package-low.sh` still runs its own optional Trivy scan (`trivy.json`, §9.1) for the reviewers. That scan is informational and does not stop packaging, and it uses Trivy's defaults, so its counts differ from Phase 5a |
-| Result over time | A scan reflects the vulnerability database on the day it runs. A new CVE can fail an unchanged image, so re-scan before each release |
-
-
-**Phase 6: Functional test (recommended).** Using a copy of the playbooks and roles (no inventory secrets) on the low side:
-
-```bash
-export ANSIBLE_RT_REGISTRY=localhost ANSIBLE_RT_TAG=2.21-2     # the local build, see §10.2
-ansible-rt ansible-playbook --syntax-check site.yaml
-ansible-rt ansible-lint
-```
-
-If an OL8 VM is available on the low side, pull and self-test the image there too. That reproduces the high-side host combination (§11).
-
-**Phase 7: Package.**
-
-```bash
-transfer/package-low.sh localhost/ansible-rt:2.21-2 /media/transfer
-```
-
-**Phase 8: Handover.** Hand the media to the transfer team together with the target reference, for example `nexus.example.internal:8443/ansible/ansible-rt:2.21-2`. Their verification and push are covered in §9.3. `transfer/publish-high.sh` is the reference script for that verify-and-push step.
-
-**Phase 9: Adopt on the jump host.** Pull the image and confirm its identity, then switch to it:
-
-```bash
-podman pull nexus.example.internal:8443/ansible/ansible-rt:2.21-2
-podman image inspect --format '{{.Id}}' nexus.example.internal:8443/ansible/ansible-rt:2.21-2
-#   must equal IMAGE_ID from the bundle
-podman run --rm --pull=never nexus.example.internal:8443/ansible/ansible-rt:2.21-2 rt-selftest
-# switch: change tag in ansible-rt.cfg (shared: /opt/ansible-rt/bin/ansible-rt.cfg)
-```
-
-**Phase 10: Rollback.** Set `tag` in `ansible-rt.cfg` back to the previous tag, which remains in Nexus and in local storage. Nothing else changes.
-
-### 7.5 Change scenarios
-
-| Change | Edit | Then run | Tag |
-|---|---|---|---|
-| Add or upgrade a collection | `pkgs/requirements.yaml` | Phases 2 to 9 | `-N+1` |
-| Add a Python library | `pkgs/requirements.in` | Phases 2 to 9 | `-N+1` |
-| Add an OS package | `pkgs/bindep.in` | Phases 2 to 9 | `-N+1` |
-| Add or modify a helper tool | `scripts/<tool>` | Phases 3 to 9 (scripts are copied into `context/_build`) | `-N+1` |
-| Custom build step | `additional_build_steps` in `execution-environment.yaml` | Phases 3 to 9 | `-N+1` |
-| Security refresh, no input change | Update the base image digest in `execution-environment.yaml` | Phases 2 to 9 (re-resolve picks up newer releases within the allowed ranges) | `-N+1` |
-| ansible-core minor upgrade | `CORE` spec in `resolve-deps.sh` and `ansible_core` in `execution-environment.yaml`, after reading the porting guide | Phases 2 to 9 | `<new>-1` |
-| ansible-builder upgrade | `BUILDER_SPEC` in `generate-context.sh` | Phases 3 to 9; review the `context/Containerfile` diff carefully | `-N+1` |
-
-### 7.6 Rules
-
-- **Never hand-edit `context/`.** `generate-context.sh` deletes and regenerates it, so manual edits are lost by design. Put customisations in `execution-environment.yaml`.
-- Never ship a build from a dirty tree. `build-image.sh` enforces this unless `ALLOW_DIRTY=1` is set, which is for throwaway builds only.
-- Never reuse a shipped tag.
-- Commit generated files in the same commit as the input change that caused them.
-
-### 7.7 Full re-create (clean slate)
-
-Use this when the build state cannot be trusted or must be proven from nothing: a suspected corrupt lock or context, a move to a new build host, a long gap since the last build, or an ansible-builder upgrade that produced unexplained drift. It is the same pipeline as the first release (Phases 2 to 9), preceded by a cleanup.
-
-| Rule | Reason |
-|---|---|
-| Delete only **generated** files and local build state. Never delete the hand-maintained inputs (`pkgs/requirements.yaml`, `pkgs/requirements.in`, `pkgs/bindep.in`, `execution-environment.yaml`, `scripts/`, `tools/`, `transfer/`, `bin/`, `docs/`). | Inputs are the only thing that cannot be regenerated (P1). |
-| The rebuilt image gets a **new tag** (`-N+1`, or `<new>-1` for a core upgrade). | Re-resolving can move versions inside the allowed ranges, so the content differs. A shipped tag is immutable (§5.5). |
-| Keep the previous shipped tag on the jump host until the new one is verified. | It is the rollback target (Phase 10). |
-| Never delete anything in Nexus. | Nexus is operated by the transfer team (§9.3). |
-
-What is cleaned:
-
-| Category | Items |
-|---|---|
-| Generated files | `pkgs/requirements.lock.yaml`, `pkgs/requirements.combined.txt`, `pkgs/requirements.txt`, `pkgs/bindep.txt`, `context/` (regenerated by `generate-context.sh`) |
-| Data | `discovery/` output, bundles that were never handed over (including any partial bundle, which `package-low.sh` refuses to overwrite), the ansible-builder venv, pip, uv and Trivy caches, old scan reports (`~/.local/state/ansible-rt/scans`) |
-| Images | Local `localhost/ansible-rt` tags that were never shipped, dangling images and build cache, optionally the base image to force a fresh pull |
-| High side (after verification only) | Old tags in per-user storage and in the shared store (§10.7), old wrapper installs and `ansible-rt.cfg` or `ANSIBLE_RT_*` settings |
-
-The exact commands are in `README.md`, Scenario 3.
+The CI runner is the OL9 build host, using a shell executor under a dedicated account with rootless Podman. Jobs are serialised (one at a time) because they share local image tags, caches and disk. The account holds only: Git credentials for the bot, an API token for opening refresh MRs, and the Trivy database cache. It holds no signing key and no high-side credentials. The staging area for bundles is owned by the runner account and readable by release managers.
 
 ---
 
-## 8. Dependency management
+## 8. Air-gap transfer
 
-### 8.1 The three lists
-
-The image is defined by three dependency lists: **collections**, **controller-side Python packages** and **OS packages**. For each one, the team maintains only the *direct* needs (`pkgs/requirements.yaml`, `pkgs/requirements.in`, `pkgs/bindep.in`). Transitive dependencies are resolved by tooling and committed as lock files (§7.2).
-
-### 8.2 Mapping the estate to collections
-
-| Area | Collection(s) | Executes on | Controller Python deps |
-|---|---|---|---|
-| OL 8/9/10 | `ansible.posix`, `community.general`, `ansible.utils` | Target (mostly) | `netaddr` (ipaddr filters), `jmespath` (`json_query`) |
-| Windows 10/11 | `ansible.windows`, `community.windows` | Target (PowerShell) | None over SSH |
-| Microsoft AD | `microsoft.ad` | A Windows host (DC or domain member) | None for modules. `sansldap`, `pyspnego`, `dnspython`, `dpapi-ng` only for the LDAP inventory/lookups, which are not currently used |
-| HashiCorp Vault | `community.hashi_vault` | **Controller** | `hvac` |
-| Infoblox NIOS | `infoblox.nios_modules` | **Controller** | `infoblox-client` |
-| Podman on hosts | `containers.podman` | Target | None |
-| VMware vSphere | `vmware.vmware` (+ `community.vmware` for modules not yet migrated) | **Controller** | Declared by the collections; resolved by introspection |
-
-### 8.3 Why "executes on" matters
-
-Target-side collections need nothing in the image beyond the collection itself. Controller-side collections run **inside the container**. They therefore need their Python libraries in the image, plus network reachability and TLS trust from the container (§10.4).
-
-### 8.4 Locking
-
-**Collections** are pinned to exact versions in `pkgs/requirements.lock.yaml`, including transitive collection dependencies.
-
-**Python packages** are pinned by `uv pip compile` for CPython 3.12 on x86_64 glibc (`x86_64-manylinux_2_28`, compatible with OL9's glibc). This produces `pkgs/requirements.txt` (pins only, consumed by ansible-builder).
-
-**OS packages** are not version-pinned: the base image digest and OL9 repositories at build time determine them. They are recorded per build in the SBOM and in `CONTENTS.txt` in the bundle.
-
-### 8.5 Limits of introspection
-
-Introspection only knows what collections *declare*. For each module, lookup or inventory plugin in regular use, check the requirements section of `ansible-doc -t <type> <fqcn>` and add anything undeclared to `pkgs/requirements.in`.
-
-The VMware collections are in transition. Modules are moving from `community.vmware` to `vmware.vmware`, and recent `community.vmware` releases replaced the pyvmomi/vSphere SDK dependencies with `vcf-sdk`. That is exactly why VMware's Python dependencies are left to introspection rather than hard-coded.
-
-### 8.6 Discovery
-
-`tools/discover-usage.sh` reports what the existing automation references by fully qualified name, filtered against installed collections. Its known blind spot is legacy short module names (for example `win_copy:`), which are caught later by `--syntax-check` and `ansible-lint` against the new image (Phase 6).
-
----
-
-## 9. Air-gap transfer
-
-### 9.1 Bundle contents
+### 8.1 Bundle and identity
 
 | File | Purpose |
 |---|---|
-| `ansible-rt-<tag>.oci.tar` | The image: one self-contained OCI archive with all layers |
-| `IMAGE_ID` | The image's config digest, used as the identity check (§9.2) |
-| `image-inspect.json` | Full image metadata, including labels |
-| `CONTENTS.txt` | ansible version, collection list and pip list, readable without loading the image |
-| `source.tar.gz`, `SOURCE_REVISION` | The exact Git tree and commit that produced the image, including the wrapper `bin/ansible-rt` |
-| `sbom.spdx.json` | SBOM (if `syft` is installed on the build host) |
-| `trivy.json` | Vulnerability scan (if `trivy` is installed) |
-| `SHA256SUMS`, `SHA256SUMS.asc` | Checksums of every file, and an optional GPG detached signature |
+| `ansible-rt-<tag>.oci.tar` | The image, self-contained |
+| `IMAGE_ID` | The image's config digest. It is unchanged by save, push and pull, so it is the identity checked at every hop (build, Nexus, jump host) |
+| `image-inspect.json`, `CONTENTS.txt` | Metadata; ansible version, collections and pip list, readable without loading the image |
+| `source.tar.gz`, `SOURCE_REVISION` | The exact Git tree and commit, including the wrapper and the storage configurations |
+| `sbom.spdx.json`, `trivy.json` | SBOM and informational scan |
+| `SHA256SUMS`, `SHA256SUMS.asc` | Checksums and the release manager's signature |
 
-### 9.2 Image identity
+Layers use Podman's default gzip compression (not `zstd:chunked`, which an older OL8 Podman may not handle). Bundles are never overwritten.
 
-An image ID is the SHA-256 of the image's configuration blob. It stays the same through `podman save`, a registry push and a pull. A manifest digest, by contrast, can change if layers are recompressed in transit. The image ID is therefore the identity that is checked at each hand-off:
-- the low-side build
-- after the push to Nexus (the `config.digest` in the manifest)
-- after the pull on the jump host
+### 8.2 Signing
 
-### 9.3 Interface with the transfer team
+Bundles are **signed**. The release manager signs `SHA256SUMS` with a personal or team release key held by people, not by the runner. This keeps the signing key off the build host, and it makes the signature an explicit act of release approval. The public key is given to the transfer team once and on every rotation.
 
-The transfer and Nexus publication processes belong to another team. This design defines only what is handed over and what is needed in return.
+### 8.3 Interface with the transfer team
 
-**We provide:** the bundle directory on external media, the target reference (Nexus host, repository path, name and tag), the expected `IMAGE_ID`, and the public key used for `SHA256SUMS.asc` if signing is in use.
+**We provide:** the signed bundle on media, the target reference `<nexus>/ansible/ansible-rt:<tag>`, the expected `IMAGE_ID`, and the public signing key.
 
 **We need:**
-- Verification of `SHA256SUMS`, and of the signature if signing is in use.
-- The OCI archive pushed unmodified to the agreed reference. For example: `skopeo copy oci-archive:<file> docker://<nexus>/<path>/ansible-rt:<tag>`.
-- Confirmation that the pushed image's config digest equals `IMAGE_ID`.
-- Tags treated as immutable.
-- Pull access for the account that populates the jump host's image store (the administrator in the shared model, §10.7, or each user in the per-user fallback).
+- Signature and checksum verification.
+- An unmodified push of the OCI archive, for example `skopeo copy oci-archive:<file> docker://<ref>`.
+- Confirmation that the config digest in Nexus equals `IMAGE_ID`.
+- Immutable tags.
+- Pull access for the jump host administrator account.
 
-**Nexus prerequisites to confirm with that team:**
-- A Docker *hosted* repository with an HTTPS connector.
-- The Docker Bearer Token Realm enabled; without it, `podman login` fails.
-- The Nexus CA certificate distributed to jump hosts at `/etc/containers/certs.d/<host:port>/ca.crt`.
+`transfer/publish-high.sh` is our reference implementation of this step for the transfer team (README; hardening in IA-19).
 
-### 9.4 Media hygiene
-
-- Build with Podman's default gzip layer compression. Do not use `zstd:chunked`, which an older Podman on the OL8 jump host may not handle.
-- Produce one bundle per tag. `package-low.sh` refuses to overwrite an existing bundle.
-- Bundles are plain files, so they can be inspected by the transfer team's own tooling before import.
+**Nexus prerequisites:** a Docker *hosted* repository with an HTTPS connector, the Docker Bearer Token Realm enabled, and the Nexus CA on the jump host at `/etc/containers/certs.d/<host:port>/ca.crt`.
 
 ---
 
-## 10. Runtime design on the jump host
+## 9. Multi-user runtime on the jump host
 
-### 10.1 Execution model
+### 9.1 Model
 
-| Model | Description | Assessment |
-|---|---|---|
-| Long-running container + `podman exec` | `podman run -d … sleep infinity`, then `podman exec -it <name> ansible …` | **Rejected.** Bind mounts are fixed at creation, so the per-session ssh-agent socket path breaks after re-login. An image upgrade requires recreating the container, and state drifts. |
-| **Ephemeral `podman run --rm` per command** | A fresh container for every invocation | **Selected.** Fresh mounts every time, never a half-upgraded state, and startup overhead well under a second. |
-
-### 10.2 The wrapper (`bin/ansible-rt`)
-
-The wrapper has two usage modes:
-- **Prefix mode:** `ansible-rt ansible all --list-hosts`, `ansible-rt ansible-lint site.yaml`, `ansible-rt list-my-inventory -i inventories/prod`, `ansible-rt bash`.
-- **Transparent mode:** symlink a tool name to the wrapper in the user's `~/bin` (`ln -s ansible-rt ~/bin/ansible`). This affects only that user's PATH. Do not use it on an account that also runs other projects needing the system Ansible.
-
-**Image selection is configuration, not code.** The wrapper builds the image reference `<registry>/<image_name>:<tag>` from settings, using the same precedence as Ansible: environment variables (`ANSIBLE_RT_REGISTRY`, `ANSIBLE_RT_IMAGE_NAME`, `ANSIBLE_RT_TAG`, or a full `ANSIBLE_RT_IMAGE`), then the first config file found, then built-in defaults. The config file `ansible-rt.cfg` is searched at `$ANSIBLE_RT_CONFIG`, `./ansible-rt.cfg`, `~/.ansible-rt.cfg` and next to the real wrapper script (symlinks are resolved); the first one found is used and files are not merged. The file is parsed for three known keys and never executed. Consequences:
-- A release changes one `tag` line, and a rollback reverts it. No script is edited.
-- The same wrapper tests a local build on the low side (`registry = localhost`) and runs the Nexus image on the high side (§7.4 Phase 6).
-- `ansible-rt --show-config` reports the file and image in use.
-
-| Flag / mount | Purpose |
-|---|---|
-| `--rm`, `--init` | Ephemeral container; an init process reaps SSH ControlPersist children and forwards signals (Ctrl-C) |
-| `--userns=keep-id` | Run as the invoking UID, so key files are readable with correct ownership and files written to the repo stay owned by the user |
-| `--network=host` | Share the jump host's network namespace (§10.3) |
-| `--security-opt label=disable` | SELinux would otherwise block the ssh-agent socket (trade-off, §13) |
-| `--pull=never` | Only run images explicitly pulled from Nexus |
-| Git repo root → `/work` | Playbooks, roles and inventory; the working directory is preserved relative to the repo root |
-| `$SSH_AUTH_SOCK` → `/run/ssh-agent.sock` | Agent authentication; the private key never enters the container |
-| `~/.ssh` (ro) and `~/.ssh/known_hosts` (rw) | Keys and SSH config read-only; host keys can still be recorded |
-| `/etc/pki/ca-trust/extracted` (ro) | The host's TLS trust store (§10.4) |
-| `ANSIBLE_VAULT_PASSWORD_FILE` → `/run/secrets/vault-pass` (ro) | Ansible Vault password |
-| `~/.vault-token` (ro), `ANSIBLE_*`, `VAULT_*` env | Settings and HashiCorp Vault authentication passed through |
-
-### 10.3 Connectivity to managed VMs
-
-**Network.** With `--network=host` the container has no network of its own: no bridge and no NAT. Connections originate from the jump host's IP address and use the same DNS, `/etc/hosts`, routes and firewall path as today. Any rule that permits the jump host already permits the container.
-
-**Linux VMs.** The image contains its own OpenSSH client, and Ansible's `ssh` connection plugin uses it exactly as on the host. Key-pair authentication works through the agent socket or the read-only `~/.ssh` mount. Because of `keep-id`, key files keep their owner and `0600` permissions, so ssh's permission checks pass.
-
-**Windows VMs.** These use the same `ssh` connection plugin. Inventory keeps `ansible_connection: ssh` and `ansible_shell_type: powershell` (or `cmd`, matching the host's OpenSSH `DefaultShell`). `ansible.windows` modules are PowerShell sent over the session, and no extra Python is needed anywhere.
-
-**Connection reuse.** SSH ControlPersist works within a run (control sockets live under `ANSIBLE_HOME`) and is lost between runs. The cost is one extra handshake per host per run.
-
-### 10.4 Controller-side integrations
-
-Vault lookups, Infoblox, vCenter and any LDAP queries execute **inside the container**, because `localhost` and `delegate_to: localhost` refer to the container. Reachability is covered by host networking.
-
-TLS trust is handled in two parts. First, the image sets `REQUESTS_CA_BUNDLE` to the system bundle, because `requests` otherwise ignores the OS trust store. Second, the wrapper mounts the jump host's extracted trust store read-only. The container therefore trusts exactly what the jump host trusts, and a new internal CA never requires an image rebuild.
-
-### 10.5 Behaviour differences from a host-installed Ansible
-
-| Area | Difference | Action |
-|---|---|---|
-| `localhost` / `connection: local` | Targets the **container**, not the jump host | Any play that configures the jump host itself must address it by hostname over SSH |
-| Filesystem visibility | Only the Git repo (plus the explicit mounts) is visible | Keep everything Ansible reads inside the repo, or add mounts via `ANSIBLE_RT_EXTRA` |
-| Paths in `ANSIBLE_*` variables | Evaluated inside the container | Use repo-relative paths |
-| Vault password *scripts* | Execute inside the container | Ensure their interpreter exists in the image, or use a plain password file |
-| `known_hosts` | Must already exist on the host to be writable | `touch ~/.ssh/known_hosts` once |
-| ControlPersist | Not shared between runs | None needed |
-
-### 10.6 Coexistence with the system Ansible
-
-The system Ansible and Python packages on the jump host are not modified, invoked or shadowed for other users. Other projects keep their versions.
-
-### 10.7 Availability to all users
-
-The runtime is provided once for the whole jump host. It supplies only the *execution environment*. Playbooks, roles, inventory, vault files and SSH keys belong to each user and are supplied at run time (§10.2).
-
-**Selected model: shared wrapper plus a shared read-only image store.**
+The runtime is installed **once** per jump host by an administrator and used by every user. It provides only the execution environment. Playbooks, inventory, keys and secrets stay in each user's own account and repository.
 
 | Component | Location | Owner | Purpose |
 |---|---|---|---|
-| Wrapper | `/opt/ansible-rt/bin/ansible-rt` | root, `0755` | The same script for everyone; its directory is on every user's `PATH` through `/etc/profile.d/ansible-rt.sh` |
-| Image | `/opt/ansible-rt/storage` (a Podman graph root) | root, world-readable | One copy of the image, listed in `additionalimagestores` in `/etc/containers/storage.conf` so every rootless Podman sees it read-only |
-| Default image reference | `/opt/ansible-rt/bin/ansible-rt.cfg` (`registry`, `tag`) | root | Selects the tag for all users; a user may override it with an environment variable or a personal `~/.ansible-rt.cfg` for testing (§10.2) |
-| Playbooks, roles, inventory | Each user's own Git checkout | The user | Mounted at `/work` for the run |
-| SSH keys, agent, vault password, Vault token | Each user's own account | The user | Mounted read-only for the run (§10.2) |
+| Wrapper | `/opt/ansible-rt/bin/ansible-rt` | root, `0755` | One script for everyone; on every user's `PATH` via `/etc/profile.d/ansible-rt.sh` |
+| Active image | `/opt/ansible-rt/bin/ansible-rt.cfg` (`registry`, `image_name`, `tag`) | root, `0644` | One line selects the tag for all users |
+| Shared image store | `/opt/ansible-rt/storage` | root | One read-only copy of each released tag |
+| Store configuration (administrator) | `/opt/ansible-rt/etc/storage-admin.conf` | root | Used only to pull into and remove from the shared store |
+| Store configuration (users) | `/opt/ansible-rt/etc/storage-user.conf` | root, `0644` | Used by the wrapper for every user run (§9.2) |
+| Per-user run state | `~/.local/share/ansible-rt/storage` | each user | Writable container layers (discarded after each run) and Podman's metadata for that user |
 
-Each user's containers still run in that user's own rootless storage and user namespace (`--userns=keep-id`). Runs of different users therefore do not interact. The shared store holds only the read-only image layers.
+Users do not log in to Nexus, do not pull, and do not install anything. The only per-user prerequisites are rootless Podman basics (§9.8).
 
-**Why not install the runtime in `/opt/ansible`.** The Python 3.12 environment is built on OL9 against OL9's glibc and OS libraries. Copying it onto the OL8 jump host depends on host packages again, needs a rebuild after the OL9 upgrade, and removes the isolation from the system Ansible that G1 and G6 require. Only the *wrapper* (a small script) belongs under `/opt`; the runtime stays in the image.
+### 9.2 The shared image store: how it works
 
-**Alternative: per-user pull.** Each user runs `podman login` and `podman pull` into their own storage. This needs no administrator setup, but every user stores a full copy, and every tag switch needs every user to act. It remains the fallback if the shared store cannot be validated (open item OI-2 in `open-items.md`).
+Rootless Podman normally keeps images in each user's own storage. The shared store replaces that with one root-owned copy that every user reads. Podman supports this through **additional image stores**: extra, read-only image locations that Podman treats as already present. This is why the wrapper's `--pull=never` finds the image with no pull and no login.
 
-**What a user supplies on the command line.** The playbook, inventory and variables come from the command, for example `ansible-rt ansible-playbook -i inventories/prod site.yaml`. The wrapper mounts the Git root of the current directory as `/work` and starts in the same relative directory. Consequences:
+There are two problems with naively sharing a root-owned store with rootless users, and three settings solve them:
 
-- Anything Ansible reads must be inside that repository, or be added with `ANSIBLE_RT_EXTRA="-v /srv/shared:/srv/shared:ro"`. A path such as `-i /srv/shared/inventory` that is not mounted is not found.
-- Outside a Git repository the wrapper mounts only the current directory.
-- Files written under `/work` persist and stay owned by the user. Anything written elsewhere in the container, including facts and caches under `/tmp`, is discarded when the run ends.
-- Nothing about a user's repository, keys or secrets is stored in the shared installation.
+| Problem | Setting | Effect |
+|---|---|---|
+| Files inside image layers keep their original owners and modes. Many are root-owned and not world-readable, and in a rootless user namespace host root is not mapped, so users could not read them | `force_mask = "shared"` in the **administrator's** store configuration | Layer files are written readable by everyone (`0755`). Each file's real owner and mode are kept in an extended attribute (`user.containers.override_stat`) |
+| Containers must still see the real owners and modes, not the mask | `mount_program = "/usr/bin/fuse-overlayfs"` in **both** configurations | `fuse-overlayfs` presents the stored real owners and modes to processes in the container, and maps IDs for the user namespace. `force_mask` requires a mount program |
+| Changing the host's global `/etc/containers/storage.conf` would affect other projects' rootful Podman, and is silently ignored by any user who has their own `~/.config/containers/storage.conf` | A **dedicated** storage configuration, passed by the wrapper with `CONTAINERS_STORAGE_CONF=/opt/ansible-rt/etc/storage-user.conf` | ansible-rt runs always use the same settings for every user. The host's global configuration, other projects and users' own Podman use are untouched |
 
-**Release and rollback in the shared model.** The administrator pulls the new tag into the shared store (additive; the old tag stays), changes `tag` in `/opt/ansible-rt/bin/ansible-rt.cfg`, and users pick it up with their next command. Rollback is changing that value back. Old tags are removed from the shared store only after the new one is verified.
+The two configurations:
 
----
+```toml
+# /opt/ansible-rt/etc/storage-admin.conf  (administrator: populate and prune the store)
+[storage]
+driver   = "overlay"
+graphroot = "/opt/ansible-rt/storage"
+runroot   = "/run/ansible-rt-store"
 
-## 11. Platform compatibility
+[storage.options.overlay]
+mount_program = "/usr/bin/fuse-overlayfs"
+force_mask    = "shared"
+```
 
-### 11.1 OL9 image on the OL8 jump host
+```toml
+# /opt/ansible-rt/etc/storage-user.conf  (every user, via the wrapper)
+[storage]
+driver    = "overlay"
+graphroot = "$HOME/.local/share/ansible-rt/storage"
+runroot   = "$XDG_RUNTIME_DIR/ansible-rt/storage"
 
-Red Hat's container compatibility matrix lists RHEL/UBI 9 images on RHEL 8 hosts as **supported**, in the "workload specific" category (host and image major versions differ). Oracle Linux tracks this in practice. The conditions are that the container is unprivileged and does not interact with kernel-version-specific interfaces (ioctl, `/proc`, `/sys`, netfilter, eBPF, kernel modules). This runtime qualifies: it is rootless and unprivileged, and runs only Python, an SSH client and HTTPS calls. The general caveat that newer userspace may eventually need newer kernel features does not apply to this workload and disappears with the OL9 upgrade.
+[storage.options]
+additionalimagestores = ["/opt/ansible-rt/storage"]
 
-### 11.2 OL8 jump host prerequisites
+[storage.options.overlay]
+mount_program = "/usr/bin/fuse-overlayfs"
+```
 
-| Item | Requirement |
+The per-user `graphroot` is deliberately separate from the user's default Podman storage, so ansible-rt never conflicts with whatever else a user runs with Podman. It holds only short-lived writable layers and Podman's metadata. With `fuse-overlayfs` mapping IDs on the fly, no per-user copy of the image is expected; the acceptance test confirms this (README, Shared installation). If home directories are on NFS, point `graphroot` at a local path instead (open-items.md, IA-9).
+
+**Consequence of `force_mask`.** Every file inside the image is readable by every user of the jump host. That is acceptable only because the image contains no secrets (§5.2), and it must stay that way: never bake credentials or keys into the image. `force_mask` is marked experimental in containers/storage, which is why it has an acceptance test and a recorded fallback (open-items.md).
+
+### 9.3 The shared image store: how it is managed
+
+Only the administrator writes to the store, always with `storage-admin.conf`. Users only read it.
+
+| Operation | How | Effect on users |
+|---|---|---|
+| Add a release | `sudo env CONTAINERS_STORAGE_CONF=/opt/ansible-rt/etc/storage-admin.conf podman pull <ref>`; then verify `IMAGE_ID`; then run `rt-selftest` **as an ordinary user** with `ANSIBLE_RT_TAG=<tag>` | None. Additive; the active tag is unchanged |
+| Pilot a release | Selected users run with `ANSIBLE_RT_TAG=<new tag>` in their own shell | Only those users |
+| Activate | Change `tag` in `/opt/ansible-rt/bin/ansible-rt.cfg` | Every user's **next** command; running commands finish on the old tag |
+| Roll back | Set `tag` back to the previous value | Next command |
+| Retain | Keep the **active** and the **previous** tag at all times | Rollback is always one line |
+| Remove | Only tags older than the previous one, in an announced window: `podman rmi` with `storage-admin.conf` | A container still running on a removed tag would lose its layers. Never remove the active or previous tag |
+| Capacity | About 1 GB per tag; plan for three tags plus headroom in `/opt` | — |
+| Backup | None needed. Every tag can be re-pulled from Nexus | — |
+| Rebuild the store | Stop announcing runs, remove `/opt/ansible-rt/storage`, re-pull the active and previous tags (for example after the OL9 upgrade) | Brief outage |
+
+Locking is handled by Podman. A pull takes a short write lock on the store while user runs take read locks, so a run that starts during a pull may wait briefly but never sees a partial image.
+
+### 9.4 How a user's command runs
+
+For `ansible-rt ansible-playbook -i inventories/prod site.yaml`, run from inside the user's own Git checkout:
+
+| Step | What the wrapper does |
 |---|---|
-| Podman | Latest `container-tools` stream available from the high-side mirror |
-| `--init` support | `podman-catatonit` (OL8) or `catatonit` (OL9) installed |
-| Rootless | Entries for the user in `/etc/subuid` and `/etc/subgid` |
-| Storage | If `podman info` reports `vfs`, install `fuse-overlayfs` |
-| Registry trust | Nexus CA at `/etc/containers/certs.d/<host:port>/ca.crt`; `podman login` done by whoever pulls the image |
+| Select the image | `<registry>/<image_name>:<tag>` from `ANSIBLE_RT_*` environment variables (pilots only), else `/opt/ansible-rt/bin/ansible-rt.cfg` |
+| Select storage | `CONTAINERS_STORAGE_CONF=/opt/ansible-rt/etc/storage-user.conf` |
+| Mount the code | The Git root of the current directory at `/work`, starting in the same relative folder; outside a repository, only the current directory |
+| Add identity | `--userns=keep-id` (the user's own UID); ssh-agent socket; `~/.ssh` read-only with `known_hosts` writable; host trust store read-only; vault password file and `~/.vault-token` read-only; `ANSIBLE_*` and `VAULT_*` passed through |
+| Network | `--network=host`: the jump host's own IP, DNS and routes |
+| Run | `podman run --rm --init --pull=never --security-opt label=disable …`; the container is removed when the command ends |
 
-`tools/bastion-check.sh` is a read-only script that prints the OS and package versions behind this table. Run it on the lab VM and on the jump host and compare the output before the first adoption.
+Files written under `/work` persist in the user's repository and stay owned by that user. Everything else written in the container is discarded.
 
-OL8 defaults (runc, CNI networking, cgroups v1) differ from OL9 (crun, Netavark, cgroups v2). None of them affect this runtime, because it uses host networking and sets no resource limits.
+### 9.5 Isolation and concurrency
 
-### 11.3 Jump host upgrade to OL9
+| Area | Behaviour |
+|---|---|
+| Between users | Each run is the invoking user's own rootless container in their own user namespace and storage. Podman can mount only what that user can already read, so one user's container never sees another user's repository, keys or secrets |
+| Concurrent runs | No coordination needed. Containers are unnamed and independent; scratch state (facts, caches, SSH control sockets) lives inside each container |
+| Shared store | Read-only to users; concurrent reads are the normal case |
+| Not isolated | Files in a checkout two runs both write (give each user their own checkout), and CPU and memory: no limits are set, so the team agrees a `forks` guideline. If needed, the administrator limits per-user resources with systemd user slices |
 
-The image, wrapper and process are unchanged, and the configuration becomes "fully compatible". If Podman behaves oddly after an in-place upgrade, run `podman system reset` and re-pull from Nexus. No state of value lives in local container storage.
+### 9.6 Controller-side tasks (resolution of OI-1)
 
-### 11.4 Build-side compatibility
+Lookups, filters and inventory plugins (for example the `community.hashi_vault` and Infoblox lookups) **always** run in the Ansible process, which is the container. They cannot be delegated anywhere else. Keeping the matching modules (`delegate_to: localhost`) in the container too means one environment, one lock file and one self-test.
 
-Building on OL9 with an OL9 base is fully compatible. Optionally, keep an OL8 VM on the low side to reproduce the high-side combination before packaging (Phase 6).
+The container already *is* the jump host on the network: same source IP, DNS, routes, firewall path and TLS trust. What it does not share is the host's filesystem, CLIs, sudo, services and hostname.
+
+| A task with `localhost` / `delegate_to: localhost` that… | Runs |
+|---|---|
+| Only calls an API (Vault, Infoblox, vCenter, AD, REST) | In the container (standard) |
+| Writes files that must persist | In the container, writing under the repository (`/work`, for example `{{ playbook_dir }}/artifacts/`, ignored by Git). For a team location, the administrator provides a group-writable path and users mount it with `ANSIBLE_RT_EXTRA` |
+| Calls a CLI | In the container, after the CLI is added to the image through an MR |
+| Uses `become`, or changes the jump host's own packages, files or services | **On the jump host over SSH**, as an ordinary managed node: a `jumphost` inventory entry and `delegate_to: jumphost`. It needs only a supported Python on the jump host (≥ 3.9, installed alongside the system Python), no API libraries |
+
+Redirecting `localhost` itself to the jump host is **not** used. It would place `localhost` in the `all` group and split API work across two environments.
+
+Every repository is checked once before it moves to ansible-rt (README, "Onboarding a repository").
+
+### 9.7 Behaviour differences from a host-installed Ansible
+
+| Area | Difference | Action |
+|---|---|---|
+| `localhost` | Is the container | §9.6 |
+| Visible files | Only the repository plus explicit mounts | Keep inputs in the repository, or `ANSIBLE_RT_EXTRA="-v /path:/path:ro"` |
+| Paths in `ANSIBLE_*` variables | Resolved inside the container | Use repository-relative paths |
+| Vault password scripts | Run inside the container | Use a plain password file, or an interpreter present in the image |
+| `known_hosts` | Must exist to be mountable writable | `touch ~/.ssh/known_hosts` once per user |
+| SSH ControlPersist | Not kept between runs | None |
+
+### 9.8 User onboarding
+
+Each user needs, once:
+- entries in `/etc/subuid` and `/etc/subgid`. Local users usually receive them at creation; **domain (sssd) users do not**, so the administrator adds non-overlapping ranges.
+- a real login session (`XDG_RUNTIME_DIR` set). Running as another user through `su` or `sudo -u` is not supported for rootless Podman.
+- `~/.ssh/known_hosts` present.
+
+No Nexus login, pull or installation is needed.
 
 ---
 
-## 12. Managed node considerations
+## 10. Platform compatibility
+
+| Topic | Position |
+|---|---|
+| OL9 image on the OL8 jump host | Supported by Red Hat's container compatibility matrix as "workload specific" (host and image majors differ): the container must be unprivileged and must not depend on kernel-version-specific interfaces. This runtime is rootless and runs only Python, an SSH client and HTTPS calls |
+| Jump host packages | Podman from the latest `container-tools` stream on the mirror; `fuse-overlayfs`; `podman-catatonit` (OL8) / `catatonit` (OL9) for `--init`; `tools/bastion-check.sh` reports the versions (shared-store prerequisites added by IA-18) |
+| OL8 vs OL9 Podman defaults | runc/CNI/cgroups v1 vs crun/Netavark/cgroups v2; irrelevant here (host network, no limits) |
+| Jump host upgrade to OL9 | Image, wrapper and configurations unchanged. Rebuild the shared store (§9.3) and re-run the acceptance test |
+| Build host | OL9 building an OL9 image: fully compatible. A low-side OL8 test VM can load a bundle (`podman load`) to reproduce the high-side combination before handover |
+
+---
+
+## 11. Managed node prerequisites
+
+These are owned by the estate owners. ansible-rt depends on them.
 
 | Platform | Requirement |
 |---|---|
-| OL8 | The system Python is 3.6, which ansible-core ≥ 2.17 cannot use. Install `python3.9`, `3.11` or `3.12` from AppStream and set `ansible_python_interpreter` in OL8 group_vars, or interpreter discovery picks the 3.6 platform Python. With ansible-core 2.21, `ansible.builtin.dnf` works again on EL8 (it uses a system-Python shim for the package bindings). |
-| OL9 | The default Python 3.9 meets the target minimum. |
-| OL10 | The default Python 3.12 meets the target minimum. |
-| Windows 10/11 | PowerShell 5.1 is built in. Ansible support follows Microsoft's lifecycle; it is tested on Server editions but compatible with desktop editions. Windows 10 22H2 left general servicing in October 2025, so confirm that Windows 10 machines are LTSC or ESU. |
-| Windows over SSH | Since ansible-core 2.18, `raw` commands are no longer guaranteed to run through PowerShell with UTF-8 output; use `win_shell`/`win_powershell`. Key-based logons cannot delegate credentials (the double-hop problem), so tasks reaching network shares or AD *from* the target need `become` or explicit credentials. |
+| OL8 | Python ≥ 3.9 from AppStream and `ansible_python_interpreter` set (the 3.6 platform Python is unsupported); with 2.21, `dnf` works again |
+| OL9, OL10 | Default Python (3.9, 3.12) is sufficient |
+| Windows 10/11 | OpenSSH, `ansible_shell_type: powershell`. Windows 10 must be LTSC or ESU (22H2 left general servicing in October 2025). Use `win_shell`/`win_powershell` rather than `raw` (changed in 2.18). Key-based logons cannot delegate credentials (double hop) |
 
 ---
 
-## 13. Security considerations
+## 12. Security
 
 | Concern | Control |
 |---|---|
-| Supply-chain integrity | Collections pinned exactly; Python pinned; base image pinned by digest |
-| Reviewability | Inputs, lock files and the generated Containerfile are all reviewed and committed |
-| Provenance | `revision` label, `SOURCE_REVISION` and `source.tar.gz` tie the image to one commit |
-| Vulnerability visibility | A Trivy scan gates every release (Phase 5a: HIGH and CRITICAL findings with a fix fail the check; accepted risks sit in a committed `.trivyignore`). The bundle also carries an informational scan report and an SBOM when the tools are installed |
-| Transfer integrity | `SHA256SUMS`, optional GPG signature, and the `IMAGE_ID` check at every hop |
-| Secrets | Never baked into the image; supplied at runtime read-only (agent socket, vault password file, Vault token) |
-| Least privilege | Rootless, unprivileged, `keep-id`; no `--privileged`, no added capabilities |
-| SELinux trade-off | `label=disable` is needed for the ssh-agent socket. The alternative (`:z` relabelling plus key files without an agent) must be agreed with security if this is not acceptable. Never use `:Z` on home-directory paths. |
-| Image drift | `--pull=never` and immutable tags: only deliberately pulled, verified images run |
+| Change control | Inputs change only via approved MR; generated files only via the bot; protected `main` and protected release tags |
+| Supply chain | Exact collection pins, pinned Python tree, base image by digest; every image traceable to one commit |
+| Vulnerabilities | Scan gates every MR and every release; weekly re-scan of released tags; accepted risks only in a reviewed `.trivyignore` |
+| Transfer | Signed checksums (key held by people), `IMAGE_ID` checked at every hop |
+| Secrets | Never in the image (required by the shared store's permission model); supplied per run, read-only, from the user's own account |
+| Privilege | Rootless and unprivileged; no added capabilities. `label=disable` is needed for the ssh-agent socket (accepted trade-off) |
+| Shared store | Root-owned; users have read access only; only the administrator configuration can write; the global Podman configuration is untouched |
+| Drift | `--pull=never`, immutable tags, active tag set in one root-owned file |
 
 ---
 
-## 14. Operations summary
+## 13. Responsibilities
 
-| Activity | Owner | Where |
-|---|---|---|
-| Declare, resolve, generate, review, build, scan, package (Phases 1 to 7) | ansible-rt team | Low side |
-| Media transport, verification, Nexus push (Phase 8) | Transfer team | Both sides |
-| Pull, verify, switch, rollback (Phases 9 and 10), maintain the shared installation (§10.7) | ansible-rt team | High-side jump host |
-| Full re-create when needed (§7.7) | ansible-rt team | Low side, then high side |
-
-Typical cadence is a `-N+1` refresh whenever a collection or library change is needed, plus a periodic security refresh of the base image digest. A core minor upgrade follows each ansible-core release, after reviewing its porting guide and the managed-node Python matrix.
+| Activity | Owner |
+|---|---|
+| Input changes, reviews, refresh MRs | Maintainers and code owners |
+| Release tags, release review, signing, media | Release managers |
+| Runner account, build host capacity | Build host administrator |
+| Transport, verification, Nexus push | Transfer team |
+| Shared installation, store lifecycle, tag activation and rollback, user onboarding | Jump host administrator |
+| Daily use, repository onboarding check | Users |
+| Managed node prerequisites | Estate owners |
 
 ---
 
-## 15. References
+## 14. References
 
 - Red Hat Enterprise Linux Container Compatibility Matrix: https://access.redhat.com/support/policy/rhel-container-compatibility
-- Ansible releases and maintenance (version and Python support matrix): https://docs.ansible.com/projects/ansible/latest/reference_appendices/release_and_maintenance.html
-- ansible-core 2.20 Python requirements on RHEL: https://access.redhat.com/kb/7137844
-- EL8 dnf support restored in ansible-core 2.21 (discussion and PR #86432): https://forum.ansible.com/t/cfgmgmtcamp-2026-discussion-1-12-supported-python-versions-or-supporting-older-operating-systems/45288
-- Windows SSH connection guide: https://docs.ansible.com/projects/ansible-core/devel/os_guide/windows_ssh.html
-- ansible-core 2.18 porting guide (Windows SSH `raw` change): https://docs.ansible.com/projects/ansible/13/porting_guides/porting_guide_core_2.18.html
-- microsoft.ad LDAP connection guide: https://docs.ansible.com/projects/ansible/latest/collections/microsoft/ad/docsite/guide_ldap_connection.html
-- infoblox.nios_modules inventory plugin requirements: https://docs.ansible.com/projects/ansible/latest/collections/infoblox/nios_modules/nios_inventory_inventory.html
-- community.vmware releases (migration to vmware.vmware, vcf-sdk): https://github.com/ansible-collections/community.vmware/releases
-- ansible-builder documentation: https://ansible.readthedocs.io/projects/builder/en/latest/
+- containers-storage.conf(5) (`additionalimagestores`, `force_mask`, `mount_program`): https://github.com/containers/storage/blob/main/docs/containers-storage.conf.5.md
+- Oracle Linux Podman User's Guide, storage: https://docs.oracle.com/en/operating-systems/oracle-linux/podman/storage.html
+- Ansible releases and maintenance: https://docs.ansible.com/projects/ansible/latest/reference_appendices/release_and_maintenance.html
+- ansible-core 2.21 and EL8 targets: https://forum.ansible.com/t/cfgmgmtcamp-2026-discussion-1-12-supported-python-versions-or-supporting-older-operating-systems/45288
+- Windows SSH: https://docs.ansible.com/projects/ansible-core/devel/os_guide/windows_ssh.html
+- ansible-builder: https://ansible.readthedocs.io/projects/builder/en/latest/
